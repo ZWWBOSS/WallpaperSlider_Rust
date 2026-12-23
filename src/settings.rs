@@ -129,6 +129,10 @@ pub struct AppSettings {
     /// Empty or missing entries fall back to the active main/profile folder.
     #[serde(default)]
     pub monitor_folders: HashMap<String, String>,
+    /// Force multi-monitor composite wallpaper mode (single tiled BMP via SPI_SETDESKWALLPAPER).
+    /// Useful when a third-party Windows shell replaces explorer.exe or ignores IDesktopWallpaper.
+    #[serde(default)]
+    pub force_composite: bool,
     #[serde(default)]
     pub autostart: bool,
     #[serde(default)]
@@ -181,6 +185,7 @@ impl Default for AppSettings {
             wallpaper_style: WallpaperStyle::default(),
             multi_monitor_mode: MultiMonitorMode::default(),
             monitor_folders: HashMap::new(),
+            force_composite: false,
             autostart: false,
             dark_mode: None,
             pause_on_fullscreen: true,

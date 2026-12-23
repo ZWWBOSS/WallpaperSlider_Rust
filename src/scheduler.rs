@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::compositor::compose_wallpaper;
 use crate::context::active_pool;
 use crate::fullscreen::is_fullscreen_active;
 use crate::logging;
@@ -18,6 +19,14 @@ use crate::wallpaper::{create_backend, MonitorInfo, WallpaperBackend};
 const HISTORY_LIMIT: usize = 50;
 const MAX_ATTEMPTS: usize = 8;
 const FULLSCREEN_RECHECK_SECS: u64 = 15;
+
+fn use_composite_mode(
+    settings: &AppSettings,
+    backend: &dyn WallpaperBackend,
+    monitor_count: usize,
+) -> bool {
+    monitor_count > 1 && (settings.force_composite || !backend.supports_per_monitor_native())
+}
 
 /// Refresh active monitor metadata and populate missing current wallpaper entries
 /// from the OS so the UI displays current wallpaper names right after startup.
@@ -71,13 +80,31 @@ pub fn apply_style_now(
     backend: &dyn WallpaperBackend,
     style: WallpaperStyle,
 ) -> Result<(), String> {
-    backend.set_style(style)?;
     let updated = {
         let mut settings = lock(&state.settings);
         settings.wallpaper_style = style;
         settings.clone()
     };
     let _ = crate::settings::save_settings(&updated);
+
+    let monitors = refresh_monitors(state, backend);
+    let current = lock(&state.current_wallpapers).clone();
+
+    if use_composite_mode(&updated, backend, monitors.len()) {
+        if !current.is_empty() {
+            let composite = compose_wallpaper(&monitors, &current, style)?;
+            backend.set_composite_wallpaper(&composite)?;
+        }
+    } else if let Err(err) = backend.set_style(style) {
+        if monitors.len() > 1 && !current.is_empty() {
+            logging::error(format!("原生设置显示方式失败 ({err})，改用多屏合成模式"));
+            let composite = compose_wallpaper(&monitors, &current, style)?;
+            backend.set_composite_wallpaper(&composite)?;
+        } else {
+            return Err(err);
+        }
+    }
+
     *lock(&state.last_error) = None;
     state.bump_version();
     state.notify_scheduler();
@@ -105,9 +132,13 @@ pub fn advance_all(state: &AppState, backend: &dyn WallpaperBackend, from_manual
         }
     }
 
-    // Keep OS wallpaper style in sync before setting images.
-    if let Err(err) = backend.set_style(settings.wallpaper_style) {
-        logging::error(format!("应用壁纸显示方式失败: {err}"));
+    let composite = use_composite_mode(&settings, backend, monitors.len());
+
+    // Keep OS wallpaper style in sync before setting images in native mode.
+    if !composite {
+        if let Err(err) = backend.set_style(settings.wallpaper_style) {
+            logging::error(format!("应用壁纸显示方式失败: {err}"));
+        }
     }
 
     let base_pool = active_pool(&settings, chrono::Local::now());
@@ -117,7 +148,9 @@ pub fn advance_all(state: &AppState, backend: &dyn WallpaperBackend, from_manual
         || settings.wallpaper_style == WallpaperStyle::Span;
 
     let applied = if use_single_wallpaper {
-        advance_synchronized(state, backend, &monitors, &settings, &base_pool)
+        advance_synchronized(state, backend, &monitors, &settings, &base_pool, composite)
+    } else if composite {
+        advance_independent_composite(state, backend, &monitors, &settings, &base_pool)
     } else {
         advance_independent(state, backend, &monitors, &settings, &base_pool)
     };
@@ -158,8 +191,12 @@ pub fn advance_single_monitor(
     };
 
     let settings = lock(&state.settings).clone();
-    if let Err(err) = backend.set_style(settings.wallpaper_style) {
-        logging::error(format!("应用壁纸显示方式失败: {err}"));
+    let composite = use_composite_mode(&settings, backend, monitors.len());
+
+    if !composite {
+        if let Err(err) = backend.set_style(settings.wallpaper_style) {
+            logging::error(format!("应用壁纸显示方式失败: {err}"));
+        }
     }
 
     let base_pool = active_pool(&settings, chrono::Local::now());
@@ -189,16 +226,34 @@ pub fn advance_single_monitor(
         .collect();
     let current_on_this = prev_snapshot.get(monitor_id).cloned();
 
-    let Some(chosen) = apply_one_for_monitor(
-        state,
-        backend,
-        &monitor,
-        &folder,
-        &images,
-        settings.mode,
-        &other_monitor_images,
-        current_on_this.as_deref(),
-    ) else {
+    let chosen = if composite {
+        apply_one_for_monitor_composite(
+            state,
+            backend,
+            &monitors,
+            &monitor,
+            &folder,
+            &images,
+            settings.mode,
+            settings.wallpaper_style,
+            &prev_snapshot,
+            &other_monitor_images,
+            current_on_this.as_deref(),
+        )
+    } else {
+        apply_one_for_monitor(
+            state,
+            backend,
+            &monitor,
+            &folder,
+            &images,
+            settings.mode,
+            &other_monitor_images,
+            current_on_this.as_deref(),
+        )
+    };
+
+    let Some(chosen) = chosen else {
         let msg = format!("显示器 {} 应用壁纸失败 (目录: {folder})", monitor.index);
         logging::error(&msg);
         *lock(&state.last_error) = Some(msg);
@@ -238,6 +293,7 @@ fn advance_synchronized(
     monitors: &[MonitorInfo],
     settings: &AppSettings,
     base_pool: &str,
+    composite: bool,
 ) -> Option<HashMap<String, String>> {
     if base_pool.is_empty() {
         *lock(&state.last_error) = Some("请先选择壁纸目录".into());
@@ -278,6 +334,27 @@ fn advance_synchronized(
         };
         tried.insert(candidate.clone());
 
+        let mut map = HashMap::new();
+        for m in monitors {
+            map.insert(m.id.clone(), candidate.clone());
+        }
+
+        if composite && settings.wallpaper_style == WallpaperStyle::Span {
+            match compose_wallpaper(monitors, &map, WallpaperStyle::Span)
+                .and_then(|p| backend.set_composite_wallpaper(&p))
+            {
+                Ok(()) => {
+                    logging::info(format!("全部屏幕已跨区合成壁纸: {}", file_name(&candidate)));
+                    return Some(map);
+                }
+                Err(err) => {
+                    logging::error(format!("应用跨区合成壁纸失败 {candidate}: {err}"));
+                    mark_failed(state, &candidate);
+                    continue;
+                }
+            }
+        }
+
         let resolved = match resolve_wallpaper_path(&candidate, target_w, target_h) {
             Ok(p) => p,
             Err(err) => {
@@ -294,10 +371,6 @@ fn advance_synchronized(
         }
 
         logging::info(format!("全部屏幕已切换壁纸: {}", file_name(&candidate)));
-        let mut map = HashMap::new();
-        for m in monitors {
-            map.insert(m.id.clone(), candidate.clone());
-        }
         return Some(map);
     }
 
@@ -372,6 +445,143 @@ fn advance_independent(
     }
 }
 
+/// Pick distinct wallpapers for every monitor, composite them into a single
+/// virtual-desktop BMP aligned with Windows' tiled origin, and apply via SPI.
+fn advance_independent_composite(
+    state: &AppState,
+    backend: &dyn WallpaperBackend,
+    monitors: &[MonitorInfo],
+    settings: &AppSettings,
+    base_pool: &str,
+) -> Option<HashMap<String, String>> {
+    let mut picked_this_tick: HashSet<String> = HashSet::new();
+    let mut assignments: HashMap<String, String> = HashMap::new();
+    let prev_map = lock(&state.current_wallpapers).clone();
+    let mut last_err: Option<String> = None;
+
+    for monitor in monitors {
+        let folder = resolve_monitor_folder(settings, &monitor.id, base_pool);
+        if folder.is_empty() {
+            last_err = Some("请先选择壁纸目录".into());
+            continue;
+        }
+
+        let images = scan_directories(&folder, settings.include_subfolders);
+        if images.is_empty() {
+            let msg = format!("显示器 {} 的目录中未找到图片: {folder}", monitor.index);
+            logging::error(&msg);
+            last_err = Some(msg);
+            continue;
+        }
+
+        let usable = usable_images(state, &images);
+        let current_on_this = prev_map.get(&monitor.id).map(String::as_str);
+        let tried = HashSet::new();
+        if let Some(candidate) = pick_next_image(
+            state,
+            &folder,
+            &usable,
+            settings.mode,
+            &picked_this_tick,
+            &tried,
+            current_on_this,
+        ) {
+            picked_this_tick.insert(candidate.clone());
+            assignments.insert(monitor.id.clone(), candidate);
+        } else {
+            last_err = Some(format!("显示器 {} 没有可用的壁纸图片", monitor.index));
+        }
+    }
+
+    if assignments.is_empty() {
+        if let Some(err) = last_err {
+            *lock(&state.last_error) = Some(err);
+        }
+        return None;
+    }
+
+    let composite_path = match compose_wallpaper(monitors, &assignments, settings.wallpaper_style) {
+        Ok(p) => p,
+        Err(err) => {
+            logging::error(&err);
+            *lock(&state.last_error) = Some(err);
+            return None;
+        }
+    };
+
+    if let Err(err) = backend.set_composite_wallpaper(&composite_path) {
+        logging::error(&err);
+        *lock(&state.last_error) = Some(err);
+        return None;
+    }
+
+    for monitor in monitors {
+        if let Some(chosen) = assignments.get(&monitor.id) {
+            logging::info(format!(
+                "显示器 {} (合成模式) 已切换壁纸: {}",
+                monitor.index,
+                file_name(chosen)
+            ));
+        }
+    }
+
+    Some(assignments)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_one_for_monitor_composite(
+    state: &AppState,
+    backend: &dyn WallpaperBackend,
+    monitors: &[MonitorInfo],
+    monitor: &MonitorInfo,
+    folder: &str,
+    images: &[String],
+    mode: RotationMode,
+    style: WallpaperStyle,
+    prev_snapshot: &HashMap<String, String>,
+    avoid_others: &HashSet<String>,
+    current_on_this: Option<&str>,
+) -> Option<String> {
+    let usable = usable_images(state, images);
+    let mut tried: HashSet<String> = HashSet::new();
+
+    for _ in 0..MAX_ATTEMPTS {
+        let Some(candidate) = pick_next_image(
+            state,
+            folder,
+            &usable,
+            mode,
+            avoid_others,
+            &tried,
+            current_on_this,
+        ) else {
+            break;
+        };
+        tried.insert(candidate.clone());
+
+        let mut next_map = prev_snapshot.clone();
+        next_map.insert(monitor.id.clone(), candidate.clone());
+
+        let composite_path = match compose_wallpaper(monitors, &next_map, style) {
+            Ok(p) => p,
+            Err(err) => {
+                logging::error(format!("合成单屏壁纸失败 ({candidate}): {err}"));
+                mark_failed(state, &candidate);
+                continue;
+            }
+        };
+
+        if let Err(err) = backend.set_composite_wallpaper(&composite_path) {
+            logging::error(format!("应用单屏合成壁纸失败 ({candidate}): {err}"));
+            return None;
+        }
+
+        return Some(candidate);
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_one_for_monitor(
     state: &AppState,
@@ -433,26 +643,51 @@ fn apply_snapshot(
     keep_timer_reset: bool,
 ) -> bool {
     let current_before = lock(&state.current_wallpapers).clone();
-    let monitor_map: HashMap<&str, &MonitorInfo> =
-        monitors.iter().map(|m| (m.id.as_str(), m)).collect();
+    let settings = lock(&state.settings).clone();
+    let composite = use_composite_mode(&settings, backend, monitors.len());
 
     let mut applied_any = false;
     let mut updated_map = HashMap::new();
 
-    for (monitor_id, path) in snapshot {
-        if !Path::new(path).exists() {
-            continue;
+    if composite {
+        let filtered: HashMap<String, String> = snapshot
+            .iter()
+            .filter(|(_, p)| Path::new(p).exists())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !filtered.is_empty() {
+            match compose_wallpaper(monitors, &filtered, settings.wallpaper_style)
+                .and_then(|p| backend.set_composite_wallpaper(&p))
+            {
+                Ok(()) => {
+                    applied_any = true;
+                    updated_map = filtered;
+                }
+                Err(err) => {
+                    logging::error(format!("恢复历史快照(合成模式)失败: {err}"));
+                    *lock(&state.last_error) = Some(err);
+                }
+            }
         }
-        let (w, h) = monitor_map
-            .get(monitor_id.as_str())
-            .map(|m| (m.width, m.height))
-            .unwrap_or((1920, 1080));
-        let Ok(resolved) = resolve_wallpaper_path(path, w, h) else {
-            continue;
-        };
-        if backend.set_wallpaper_for_monitor(monitor_id, &resolved).is_ok() {
-            applied_any = true;
-            updated_map.insert(monitor_id.clone(), path.clone());
+    } else {
+        let monitor_map: HashMap<&str, &MonitorInfo> =
+            monitors.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        for (monitor_id, path) in snapshot {
+            if !Path::new(path).exists() {
+                continue;
+            }
+            let (w, h) = monitor_map
+                .get(monitor_id.as_str())
+                .map(|m| (m.width, m.height))
+                .unwrap_or((1920, 1080));
+            let Ok(resolved) = resolve_wallpaper_path(path, w, h) else {
+                continue;
+            };
+            if backend.set_wallpaper_for_monitor(monitor_id, &resolved).is_ok() {
+                applied_any = true;
+                updated_map.insert(monitor_id.clone(), path.clone());
+            }
         }
     }
 
@@ -748,6 +983,7 @@ fn scheduler_step(state: &AppState, on_update: &dyn Fn()) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::{ImageFormat, Rgb, RgbImage};
     use std::fs;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -756,18 +992,24 @@ mod tests {
         monitors: Vec<MonitorInfo>,
         applied: Mutex<HashMap<String, String>>,
         all_calls: Mutex<Vec<String>>,
+        composite_calls: Mutex<Vec<String>>,
         style: Mutex<WallpaperStyle>,
+        native_per_monitor: bool,
     }
 
     impl FakeBackend {
         fn new(count: usize) -> Self {
+            Self::with_native(count, true)
+        }
+
+        fn with_native(count: usize, native_per_monitor: bool) -> Self {
             let monitors = (0..count)
                 .map(|i| MonitorInfo {
                     id: format!("MON-{}", i + 1),
                     index: i + 1,
-                    width: 1920,
-                    height: 1080,
-                    left: (i as i32) * 1920,
+                    width: 160,
+                    height: 90,
+                    left: (i as i32) * 160,
                     top: 0,
                     is_primary: i == 0,
                 })
@@ -776,7 +1018,9 @@ mod tests {
                 monitors,
                 applied: Mutex::new(HashMap::new()),
                 all_calls: Mutex::new(Vec::new()),
+                composite_calls: Mutex::new(Vec::new()),
                 style: Mutex::new(WallpaperStyle::Fill),
+                native_per_monitor,
             }
         }
 
@@ -819,6 +1063,15 @@ mod tests {
             *self.style.lock().unwrap() = style;
             Ok(())
         }
+
+        fn supports_per_monitor_native(&self) -> bool {
+            self.native_per_monitor
+        }
+
+        fn set_composite_wallpaper(&self, path: &str) -> Result<(), String> {
+            self.composite_calls.lock().unwrap().push(path.to_string());
+            Ok(())
+        }
     }
 
     fn make_temp_folder(name: &str, count: usize) -> (std::path::PathBuf, Vec<String>) {
@@ -830,8 +1083,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut files = Vec::new();
         for i in 1..=count {
-            let p = dir.join(format!("img_{i}.jpg"));
-            fs::write(&p, b"data").unwrap();
+            let p = dir.join(format!("img_{i}.png"));
+            let img = RgbImage::from_pixel(16, 9, Rgb([(i * 50) as u8, 100, 180]));
+            img.save_with_format(&p, ImageFormat::Png).unwrap();
             files.push(p.to_string_lossy().into_owned());
         }
         (dir, files)
@@ -854,7 +1108,6 @@ mod tests {
         let m2 = backend.current("MON-2").unwrap();
         assert_ne!(m1, m2, "dual monitors must show distinct wallpapers");
 
-        // Second tick must pick the remaining 2 images without repeating the first pair.
         assert!(advance_all(&state, &backend, false));
         let m1_next = backend.current("MON-1").unwrap();
         let m2_next = backend.current("MON-2").unwrap();
@@ -933,7 +1186,6 @@ mod tests {
         assert_eq!(m1, backend.current("MON-2").unwrap());
         assert_eq!(m1, backend.current("MON-3").unwrap());
 
-        // Switching to Independent mode with Span style still applies to all monitors.
         {
             let mut s = lock(&state.settings);
             s.multi_monitor_mode = MultiMonitorMode::Independent;
@@ -971,7 +1223,6 @@ mod tests {
         assert_eq!(backend.current("MON-1").unwrap(), first_m1);
         assert_eq!(backend.current("MON-2").unwrap(), first_m2);
 
-        // Manual Next replays the undone snapshot from redo stack.
         assert!(advance_all(&state, &backend, true));
         assert_eq!(backend.current("MON-1").unwrap(), second_m1);
         assert_eq!(backend.current("MON-2").unwrap(), second_m2);
@@ -1000,6 +1251,49 @@ mod tests {
         let after_m2 = backend.current("MON-2").unwrap();
         assert_ne!(after_m2, before_m2);
         assert_ne!(after_m2, before_m1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn composite_mode_handles_all_operations_when_native_unavailable() {
+        let (dir, _) = make_temp_folder("composite", 4);
+        let settings = AppSettings {
+            folder_path: dir.to_string_lossy().into_owned(),
+            multi_monitor_mode: MultiMonitorMode::Independent,
+            mode: RotationMode::Sequential,
+            ..AppSettings::default()
+        };
+        let state = AppState::new(settings);
+        let backend = FakeBackend::with_native(2, false);
+
+        assert!(advance_all(&state, &backend, false));
+        assert_eq!(backend.composite_calls.lock().unwrap().len(), 1);
+        let first_m1 = lock(&state.current_wallpapers).get("MON-1").cloned().unwrap();
+        let first_m2 = lock(&state.current_wallpapers).get("MON-2").cloned().unwrap();
+        assert_ne!(first_m1, first_m2);
+
+        // Single monitor switch keeps MON-1 unchanged and re-composites both.
+        assert!(advance_single_monitor(&state, &backend, "MON-2"));
+        assert_eq!(backend.composite_calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            lock(&state.current_wallpapers).get("MON-1").cloned().unwrap(),
+            first_m1
+        );
+        let new_m2 = lock(&state.current_wallpapers).get("MON-2").cloned().unwrap();
+        assert_ne!(new_m2, first_m2);
+
+        // Style change re-composites existing assignments.
+        apply_style_now(&state, &backend, WallpaperStyle::Fit).unwrap();
+        assert_eq!(backend.composite_calls.lock().unwrap().len(), 3);
+
+        // Undo restores exact prior snapshot via composite.
+        assert!(restore_previous(&state, &backend));
+        assert_eq!(backend.composite_calls.lock().unwrap().len(), 4);
+        assert_eq!(
+            lock(&state.current_wallpapers).get("MON-2").cloned().unwrap(),
+            first_m2
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

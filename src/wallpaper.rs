@@ -31,6 +31,16 @@ pub trait WallpaperBackend {
     fn set_wallpaper_all(&self, path: &str) -> Result<(), String>;
     fn get_style(&self) -> Result<WallpaperStyle, String>;
     fn set_style(&self, style: WallpaperStyle) -> Result<(), String>;
+    /// Whether the OS backend natively supports distinct per-monitor wallpapers
+    /// via `IDesktopWallpaper`. Returns `false` when `explorer.exe` is replaced
+    /// by a third-party shell or COM enumeration fails.
+    fn supports_per_monitor_native(&self) -> bool {
+        true
+    }
+    /// Apply a pre-composited virtual-desktop BMP using tiled desktop origin.
+    fn set_composite_wallpaper(&self, path: &str) -> Result<(), String> {
+        self.set_wallpaper_all(path)
+    }
 }
 
 /// Create the platform wallpaper backend for the current thread.
@@ -357,6 +367,113 @@ mod win {
             unsafe { wp.SetPosition(to_dwpos(style)) }
                 .map_err(|e| format!("设置壁纸显示方式失败 ({}): {e}", style.display_name_zh()))
         }
+
+        fn supports_per_monitor_native(&self) -> bool {
+            let Some(wp) = &self.wallpaper else {
+                return false;
+            };
+            let Ok(count) = (unsafe { wp.GetMonitorDevicePathCount() }) else {
+                return false;
+            };
+            if count == 0 {
+                return false;
+            }
+            for i in 0..count {
+                let Ok(raw_id) = (unsafe { wp.GetMonitorDevicePathAt(i) }) else {
+                    continue;
+                };
+                let id = pwstr_to_string(raw_id);
+                unsafe { CoTaskMemFree(Some(raw_id.0 as *const _)) };
+                if id.is_empty() {
+                    continue;
+                }
+                let id_w = to_wide(&id);
+                if let Ok(rect) = unsafe { wp.GetMonitorRECT(PCWSTR(id_w.as_ptr())) } {
+                    if rect.right > rect.left && rect.bottom > rect.top {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn set_composite_wallpaper(&self, path: &str) -> Result<(), String> {
+            let clean_path = normalize_wallpaper_path(path);
+            let abs_path = std::fs::canonicalize(&clean_path)
+                .map(|p| normalize_wallpaper_path(&p.to_string_lossy()))
+                .unwrap_or(clean_path);
+
+            set_desktop_span_mode(&abs_path)?;
+
+            // When IDesktopWallpaper COM is available (e.g. rustyfiles shell_desktop_cover),
+            // sync Position::Span and the composite path to COM as well so COM readers see
+            // the exact spanned image immediately.
+            if let Some(wp) = &self.wallpaper {
+                let path_w = to_wide(&abs_path);
+                let _ = unsafe { wp.SetPosition(DWPOS_SPAN) };
+                let _ = unsafe { wp.SetWallpaper(PCWSTR::null(), PCWSTR(path_w.as_ptr())) };
+            }
+
+            set_wallpaper_spi(&abs_path)?;
+            logging::info(format!(
+                "已通过多屏跨区合成模式 (Span 22/0) 应用壁纸: {abs_path}"
+            ));
+            Ok(())
+        }
+    }
+
+    /// Configure `HKCU\Control Panel\Desktop` for `Span` mode (`WallpaperStyle=22`,
+    /// `TileWallpaper=0`, `WallPaper=<abs_path>`) so Windows Explorer and third-party
+    /// shells (such as `gelenmedya/rustyfiles`) map each region of the composite BMP
+    /// to its exact monitor rectangle from `(min_x, min_y)`.
+    fn set_desktop_span_mode(abs_path: &str) -> Result<(), String> {
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+            REG_SZ,
+        };
+
+        let subkey = to_wide(r"Control Panel\Desktop");
+        let mut hkey = HKEY::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if status.is_err() {
+            return Err(format!("打开 Desktop 注册表项失败: {status:?}"));
+        }
+
+        let set_str = |name: &str, value: &str| -> Result<(), String> {
+            let name_w = to_wide(name);
+            let val_w = to_wide(value);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    val_w.as_ptr() as *const u8,
+                    val_w.len() * std::mem::size_of::<u16>(),
+                )
+            };
+            let s = unsafe {
+                RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), 0, REG_SZ, Some(bytes))
+            };
+            if s.is_ok() {
+                Ok(())
+            } else {
+                Err(format!("写入 Desktop\\{name} 失败: {s:?}"))
+            }
+        };
+
+        let r1 = set_str("WallpaperStyle", "22");
+        let r2 = set_str("TileWallpaper", "0");
+        let r3 = set_str("WallPaper", abs_path);
+        let _ = unsafe { RegCloseKey(hkey) };
+        r1?;
+        r2?;
+        r3?;
+        Ok(())
     }
 
     fn set_wallpaper_spi(abs_path: &str) -> Result<(), String> {
