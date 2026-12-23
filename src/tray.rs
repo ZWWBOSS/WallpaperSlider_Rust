@@ -1,92 +1,102 @@
+/// Render the app icon (stylized dual-monitor on a rounded badge) at an
+/// arbitrary pixel size. The design is authored in a 32×32 reference space and
+/// scaled, so it stays crisp at 16 / 32 / 48 / 256 px. Returns row-major RGBA.
+pub fn render_icon(size: u32) -> Vec<u8> {
+    let n = size.max(1) as usize;
+    let mut buf = vec![0u8; n * n * 4];
+    // Scale factor relative to the 32px authoring space.
+    let s = size.max(1) as f64 / 32.0;
+
+    for py in 0..n {
+        for px in 0..n {
+            let xf = px as f64;
+            let yf = py as f64;
+            let mut color: Option<[u8; 4]> = None;
+
+            // Rounded dark-blue badge background with a vertical gradient.
+            let bx0 = 1.0 * s;
+            let bx1 = 31.0 * s;
+            let by0 = 1.0 * s;
+            let by1 = 31.0 * s;
+            if xf >= bx0 && xf < bx1 && yf >= by0 && yf < by1 {
+                let clo = 6.0 * s;
+                let chi = 25.0 * s;
+                let dx = if xf < clo { clo - xf } else if xf > chi { xf - chi } else { 0.0 };
+                let dy = if yf < clo { clo - yf } else if yf > chi { yf - chi } else { 0.0 };
+                let rad = 5.0 * s;
+                if dx * dx + dy * dy <= rad * rad {
+                    let t = yf / (31.0 * s);
+                    let r = (24.0 + t * 18.0) as u8;
+                    let g = (42.0 + t * 30.0) as u8;
+                    let b = (78.0 + t * 40.0) as u8;
+                    color = Some([r, g, b, 255]);
+                }
+            }
+
+            // Left monitor screen (cool cyan-blue, horizontal gradient).
+            let lx0 = 4.0 * s;
+            let lx1 = 16.0 * s;
+            let ly0 = 9.0 * s;
+            let ly1 = 20.0 * s;
+            if xf >= lx0 && xf < lx1 && yf >= ly0 && yf < ly1 {
+                let border = xf < 5.0 * s || xf >= 15.0 * s || yf < 10.0 * s || yf >= 19.0 * s;
+                if border {
+                    color = Some([225, 238, 255, 255]);
+                } else {
+                    let t = (xf - lx0) / (lx1 - lx0);
+                    let r = (56.0 + t * 30.0) as u8;
+                    let g = (178.0 - t * 20.0) as u8;
+                    color = Some([r, g, 248, 255]);
+                }
+            }
+
+            // Right monitor screen (warm sunset, vertical gradient).
+            let rx0 = 17.0 * s;
+            let rx1 = 28.0 * s;
+            let ry0 = 9.0 * s;
+            let ry1 = 20.0 * s;
+            if xf >= rx0 && xf < rx1 && yf >= ry0 && yf < ry1 {
+                let border = xf < 18.0 * s || xf >= 27.0 * s || yf < 10.0 * s || yf >= 19.0 * s;
+                if border {
+                    color = Some([255, 240, 225, 255]);
+                } else {
+                    let t = (yf - ry0) / (ry1 - ry0);
+                    let g = (186.0 - t * 72.0) as u8;
+                    let b = (92.0 + t * 36.0) as u8;
+                    color = Some([250, g, b, 255]);
+                }
+            }
+
+            // Monitor stands (neck + base), solid light gray-blue.
+            let stand = in_rect(xf, yf, 8.0, 12.0, 20.0, 22.0, s)
+                || in_rect(xf, yf, 6.0, 14.0, 22.0, 23.0, s)
+                || in_rect(xf, yf, 20.0, 24.0, 20.0, 22.0, s)
+                || in_rect(xf, yf, 18.0, 26.0, 22.0, 23.0, s);
+            if stand {
+                color = Some([210, 224, 245, 255]);
+            }
+
+            if let Some(c) = color {
+                let i = (py * n + px) * 4;
+                buf[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    }
+
+    buf
+}
+
+/// True when point (xf, yf) lies in the design-space rectangle
+/// [x0, x1) × [y0, y1) scaled by `s`.
+#[inline]
+fn in_rect(xf: f64, yf: f64, x0: f64, x1: f64, y0: f64, y1: f64, s: f64) -> bool {
+    xf >= x0 * s && xf < x1 * s && yf >= y0 * s && yf < y1 * s
+}
+
 /// Generate a crisp 32×32 RGBA stylized dual-monitor icon in memory.
 pub fn create_app_icon_rgba() -> (Vec<u8>, u32, u32) {
-    let w: u32 = 32;
-    let h: u32 = 32;
-    let mut buf = vec![0u8; (w * h * 4) as usize];
-
-    let set_px = |buf: &mut [u8], x: u32, y: u32, rgba: [u8; 4]| {
-        if x < w && y < h {
-            let i = ((y * w + x) * 4) as usize;
-            buf[i..i + 4].copy_from_slice(&rgba);
-        }
-    };
-
-    // Rounded dark-blue background badge
-    for y in 1..31 {
-        for x in 1..31 {
-            let dx = if x < 6 {
-                6 - x
-            } else if x > 25 {
-                x - 25
-            } else {
-                0
-            };
-            let dy = if y < 6 {
-                6 - y
-            } else if y > 25 {
-                y - 25
-            } else {
-                0
-            };
-            if dx * dx + dy * dy <= 25 {
-                let t = y as f32 / 31.0;
-                let r = (24.0 + t * 18.0) as u8;
-                let g = (42.0 + t * 30.0) as u8;
-                let b = (78.0 + t * 40.0) as u8;
-                set_px(&mut buf, x, y, [r, g, b, 255]);
-            }
-        }
-    }
-
-    // Left monitor (cool cyan-blue gradient)
-    for y in 9..20 {
-        for x in 4..16 {
-            let is_border = x == 4 || x == 15 || y == 9 || y == 19;
-            if is_border {
-                set_px(&mut buf, x, y, [225, 238, 255, 255]);
-            } else {
-                let t = (x - 4) as f32 / 11.0;
-                let r = (56.0 + t * 30.0) as u8;
-                let g = (178.0 - t * 20.0) as u8;
-                let b = 248u8;
-                set_px(&mut buf, x, y, [r, g, b, 255]);
-            }
-        }
-    }
-    // Left monitor stand
-    for x in 8..12 {
-        set_px(&mut buf, x, 20, [210, 224, 245, 255]);
-        set_px(&mut buf, x, 21, [210, 224, 245, 255]);
-    }
-    for x in 6..14 {
-        set_px(&mut buf, x, 22, [210, 224, 245, 255]);
-    }
-
-    // Right monitor (warm sunset gradient)
-    for y in 9..20 {
-        for x in 17..28 {
-            let is_border = x == 17 || x == 27 || y == 9 || y == 19;
-            if is_border {
-                set_px(&mut buf, x, y, [255, 240, 225, 255]);
-            } else {
-                let t = (y - 9) as f32 / 10.0;
-                let r = 250u8;
-                let g = (186.0 - t * 72.0) as u8;
-                let b = (92.0 + t * 36.0) as u8;
-                set_px(&mut buf, x, y, [r, g, b, 255]);
-            }
-        }
-    }
-    // Right monitor stand
-    for x in 20..24 {
-        set_px(&mut buf, x, 20, [210, 224, 245, 255]);
-        set_px(&mut buf, x, 21, [210, 224, 245, 255]);
-    }
-    for x in 18..26 {
-        set_px(&mut buf, x, 22, [210, 224, 245, 255]);
-    }
-
-    (buf, w, h)
+    let size = 32;
+    (render_icon(size), size, size)
 }
 
 #[derive(Debug, Clone)]

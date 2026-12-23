@@ -125,9 +125,9 @@ mod tests {
         let svg_file = dir.join("sample.svg");
         fs::write(
             &svg_file,
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
                 <rect width="100" height="50" fill="#2266aa"/>
-            </svg>"#,
+            </svg>"##,
         )
         .unwrap();
 
