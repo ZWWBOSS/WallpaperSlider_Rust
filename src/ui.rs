@@ -360,7 +360,7 @@ impl WallpaperApp {
         if let Some(msg) = err {
             egui::Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 35))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(220, 38, 38)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(220, 38, 38)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -876,7 +876,7 @@ fn card_frame(ui: &egui::Ui) -> egui::Frame {
             Color32::from_rgb(255, 255, 255)
         })
         .stroke(Stroke::new(
-            1.0,
+            1.0_f32,
             if dark {
                 Color32::from_rgb(51, 58, 72)
             } else {
@@ -890,7 +890,7 @@ fn card_frame(ui: &egui::Ui) -> egui::Frame {
 fn status_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
     egui::Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45))
-        .stroke(Stroke::new(1.0, color))
+        .stroke(Stroke::new(1.0_f32, color))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
