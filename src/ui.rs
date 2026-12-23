@@ -90,6 +90,7 @@ mod win_ui {
     const ID_COMBO_ROT_MODE: usize = 206;
     const ID_COMBO_INTERVAL: usize = 207;
     const ID_EDIT_INTERVAL_CUSTOM: usize = 208;
+    const ID_CHK_FORCE_COMPOSITE: usize = 209;
 
     const ID_CHK_FULLSCREEN: usize = 301;
     const ID_CHK_AUTOSTART: usize = 302;
@@ -161,6 +162,7 @@ mod win_ui {
         mon_slots: Vec<MonitorSlotControls>,
         edit_main_folder: HWND,
         chk_recursive: HWND,
+        chk_force_composite: HWND,
         combo_multi_mode: HWND,
         combo_style: HWND,
         combo_rot_mode: HWND,
@@ -370,6 +372,7 @@ mod win_ui {
             let _ = create_button(hwnd, hinst, "浏览...", pad + inner_w - scale(82), cy, scale(68), scale(24), ID_BTN_MAIN_BROWSE, font_normal);
 
             let chk_recursive = create_checkbox(hwnd, hinst, "扫描子文件夹", lx + scale(86), cy + scale(28), scale(140), scale(20), ID_CHK_RECURSIVE, font_normal);
+            let chk_force_composite = create_checkbox(hwnd, hinst, "第三方桌面兼容模式 (合成多屏大图)", lx + scale(236), cy + scale(28), scale(310), scale(20), ID_CHK_FORCE_COMPOSITE, font_normal);
 
             let row2 = cy + scale(54);
             let _ = create_label(hwnd, hinst, "多屏模式:", lx, row2 + scale(3), scale(78), scale(20), 0, font_normal);
@@ -459,6 +462,7 @@ mod win_ui {
                 mon_slots,
                 edit_main_folder,
                 chk_recursive,
+                chk_force_composite,
                 combo_multi_mode,
                 combo_style,
                 combo_rot_mode,
@@ -532,6 +536,7 @@ mod win_ui {
             let settings = lock(&self.state.settings).clone();
             set_text(self.edit_main_folder, &settings.folder_path);
             set_checked(self.chk_recursive, settings.include_subfolders);
+            set_checked(self.chk_force_composite, settings.force_composite);
 
             let multi_idx = match settings.multi_monitor_mode {
                 MultiMonitorMode::Independent => 0,
@@ -894,6 +899,18 @@ mod win_ui {
                     lock(&self.state.settings).include_subfolders = is_checked(self.chk_recursive);
                     self.state.clear_rotation_caches();
                     self.persist_settings();
+                }
+                ID_CHK_FORCE_COMPOSITE => {
+                    let enabled = is_checked(self.chk_force_composite);
+                    let current_style = {
+                        let mut s = lock(&self.state.settings);
+                        s.force_composite = enabled;
+                        s.wallpaper_style
+                    };
+                    self.persist_settings();
+                    if enabled && !lock(&self.state.current_wallpapers).is_empty() {
+                        self.trigger_set_style(current_style);
+                    }
                 }
                 ID_COMBO_MULTI_MODE if notif == CBN_SELCHANGE => {
                     let idx = combo_get_sel(self.combo_multi_mode);

@@ -1,4 +1,5 @@
 pub mod autostart;
+pub mod compositor;
 pub mod context;
 pub mod fullscreen;
 pub mod logging;
