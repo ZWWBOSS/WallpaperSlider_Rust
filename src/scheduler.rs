@@ -679,10 +679,10 @@ pub fn spawn_scheduler(state: Arc<AppState>, on_update: Arc<dyn Fn() + Send + Sy
             let guard = wake_lock.lock().unwrap_or_else(|p| p.into_inner());
             match wait_time {
                 Some(dur) => {
-                    let _ = cvar.wait_timeout(guard, dur);
+                    let _guard = cvar.wait_timeout(guard, dur);
                 }
                 None => {
-                    let _ = cvar.wait(guard);
+                    let _guard = cvar.wait(guard);
                 }
             }
         });

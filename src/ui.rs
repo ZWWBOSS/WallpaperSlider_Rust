@@ -9,7 +9,8 @@ mod win_ui {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateFontW, DeleteObject, GetSysColor, GetSysColorBrush, SetBkColor, SetBkMode,
+        COLOR_WINDOW, CreateFontW, DeleteObject, GetSysColor, GetSysColorBrush, SetBkColor,
+        SetBkMode,
         SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
         FF_DONTCARE, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, OPAQUE, OUT_DEFAULT_PRECIS,
     };
@@ -25,7 +26,7 @@ mod win_ui {
         GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible, KillTimer,
         LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
         SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-        ShowWindow, TranslateMessage, COLOR_WINDOW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+        ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
         GWLP_USERDATA, HMENU, IDC_ARROW, MSG, SW_HIDE, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE,
         WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORSTATIC, WM_DESTROY,
         WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
