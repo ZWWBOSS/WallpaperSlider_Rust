@@ -1,12 +1,37 @@
 fn main() {
-    // Embed the app icon so the taskbar / Explorer / shortcuts show it.
-    // The runtime `with_window_icon` only covers the window title bar.
+    // Embed the app icon and application manifest (Common Controls v6 + Per-Monitor DPI v2).
     if cfg!(windows) {
-        winres::WindowsResource::new()
-            .set_icon("assets/icon.ico")
+        let mut res = winres::WindowsResource::new();
+        res.set_icon("assets/icon.ico")
             .set("FileDescription", "WallpaperSlider")
             .set("ProductName", "WallpaperSlider")
-            .compile()
-            .expect("failed to embed Windows icon resource");
+            .set_manifest(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="WallpaperSlider" type="win32"/>
+  <description>WallpaperSlider</description>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#,
+            );
+        res.compile()
+            .expect("failed to embed Windows icon and manifest resource");
     }
 }

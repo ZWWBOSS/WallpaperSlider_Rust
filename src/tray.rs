@@ -21,8 +21,20 @@ pub fn render_icon(size: u32) -> Vec<u8> {
             if xf >= bx0 && xf < bx1 && yf >= by0 && yf < by1 {
                 let clo = 6.0 * s;
                 let chi = 25.0 * s;
-                let dx = if xf < clo { clo - xf } else if xf > chi { xf - chi } else { 0.0 };
-                let dy = if yf < clo { clo - yf } else if yf > chi { yf - chi } else { 0.0 };
+                let dx = if xf < clo {
+                    clo - xf
+                } else if xf > chi {
+                    xf - chi
+                } else {
+                    0.0
+                };
+                let dy = if yf < clo {
+                    clo - yf
+                } else if yf > chi {
+                    yf - chi
+                } else {
+                    0.0
+                };
                 let rad = 5.0 * s;
                 if dx * dx + dy * dy <= rad * rad {
                     let t = yf / (31.0 * s);
@@ -113,234 +125,328 @@ pub enum TrayAction {
 #[cfg(target_os = "windows")]
 mod win_tray {
     use super::*;
-    use std::sync::mpsc::{self, Receiver};
-    use std::sync::Arc;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, POINT};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, LoadImageW,
+        PostMessageW, SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenu, HICON, HMENU,
+        IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MENU_ITEM_FLAGS, MF_CHECKED,
+        MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+        TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    };
 
-    use crate::context::{profile_label_zh, Profile};
+    use crate::context::{active_profile, profile_label_zh, Profile};
     use crate::settings::WallpaperStyle;
     use crate::state::{file_name, lock, AppState};
 
-    pub struct TrayManager {
-        tray: TrayIcon,
-        status_items: Vec<MenuItem>,
-        pause_item: MenuItem,
-        rx: Receiver<TrayAction>,
-        last_version: u64,
+    pub const WM_TRAYICON: u32 = WM_APP + 1;
+    pub const WM_APP_STATE_UPDATED: u32 = WM_APP + 2;
+
+    const TRAY_ICON_ID: u32 = 1001;
+
+    // Context menu command IDs (1..=N; TrackPopupMenu returns 0 on cancel).
+    const CMD_SHOW: u32 = 2001;
+    const CMD_NEXT: u32 = 2002;
+    const CMD_PREV: u32 = 2003;
+    const CMD_TOGGLE_PAUSE: u32 = 2004;
+    const CMD_QUIT: u32 = 2005;
+
+    const CMD_STYLE_BASE: u32 = 2100;
+    const CMD_PROFILE_AUTO: u32 = 2200;
+    const CMD_PROFILE_WORK: u32 = 2201;
+    const CMD_PROFILE_PERSONAL: u32 = 2202;
+
+    pub fn load_app_icon() -> HICON {
+        unsafe {
+            if let Ok(hmod) = GetModuleHandleW(PCWSTR::null()) {
+                let hinst: HINSTANCE = hmod.into();
+                // Resource ID 1 is the icon embedded by winres in build.rs.
+                if let Ok(handle) = LoadImageW(
+                    hinst,
+                    PCWSTR(1usize as *const u16),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_DEFAULTSIZE | LR_SHARED,
+                ) {
+                    if !handle.is_invalid() {
+                        return HICON(handle.0);
+                    }
+                }
+            }
+            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+        }
     }
 
-    impl TrayManager {
-        pub fn new(
-            state: &AppState,
-            wake_ui: Arc<dyn Fn(bool) + Send + Sync>,
-        ) -> Result<Self, String> {
-            let (tx, rx) = mpsc::channel::<TrayAction>();
+    pub struct WinTray {
+        hwnd: HWND,
+        hicon: HICON,
+        added: bool,
+    }
 
-            let (rgba, w, h) = create_app_icon_rgba();
-            let icon = Icon::from_rgba(rgba, w, h)
-                .map_err(|e| format!("创建托盘图标失败: {e}"))?;
-
-            // Up to 4 disabled monitor status lines at the top of the tray menu.
-            let mut status_items = Vec::new();
-            for i in 0..4 {
-                let item = MenuItem::with_id(
-                    format!("status_{i}"),
-                    if i == 0 {
-                        "当前壁纸: 加载中..."
-                    } else {
-                        ""
-                    },
-                    false,
-                    None,
-                );
-                status_items.push(item);
+    impl WinTray {
+        pub fn new(hwnd: HWND) -> Self {
+            Self {
+                hwnd,
+                hicon: load_app_icon(),
+                added: false,
             }
-
-            let menu = Menu::new();
-            for item in &status_items {
-                let _ = menu.append(item);
-            }
-            let _ = menu.append(&PredefinedMenuItem::separator());
-
-            let next_item = MenuItem::with_id("next", "下一张壁纸 (全部)", true, None);
-            let prev_item = MenuItem::with_id("prev", "上一张壁纸 (全部)", true, None);
-            let pause_item = MenuItem::with_id("toggle_pause", "暂停轮播", true, None);
-            let _ = menu.append(&next_item);
-            let _ = menu.append(&prev_item);
-            let _ = menu.append(&pause_item);
-
-            let style_submenu = Submenu::new("壁纸显示方式", true);
-            for style in WallpaperStyle::all() {
-                let item = MenuItem::with_id(style.id(), style.display_name_zh(), true, None);
-                let _ = style_submenu.append(&item);
-            }
-            let _ = menu.append(&style_submenu);
-
-            let profile_submenu = Submenu::new("情景模式", true);
-            let _ = profile_submenu.append(&MenuItem::with_id("profile_auto", "自动", true, None));
-            let _ =
-                profile_submenu.append(&MenuItem::with_id("profile_work", "强制: 工作", true, None));
-            let _ = profile_submenu
-                .append(&MenuItem::with_id("profile_personal", "强制: 个人", true, None));
-            let _ = menu.append(&profile_submenu);
-
-            let _ = menu.append(&PredefinedMenuItem::separator());
-            let show_item = MenuItem::with_id("show", "打开主界面", true, None);
-            let quit_item = MenuItem::with_id("quit", "退出", true, None);
-            let _ = menu.append(&show_item);
-            let _ = menu.append(&quit_item);
-
-            let tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                .with_tooltip("WallpaperSlider")
-                .with_icon(icon)
-                .with_menu_on_left_click(false)
-                .build()
-                .map_err(|e| format!("初始化系统托盘失败: {e}"))?;
-
-            let tx_menu = tx.clone();
-            let wake_menu = Arc::clone(&wake_ui);
-            MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
-                let id = event.id.0.as_str();
-                let action = match id {
-                    "show" => Some(TrayAction::ShowWindow),
-                    "next" => Some(TrayAction::NextAll),
-                    "prev" => Some(TrayAction::PrevAll),
-                    "toggle_pause" => Some(TrayAction::TogglePause),
-                    "profile_auto" => Some(TrayAction::SetForceProfile(None)),
-                    "profile_work" => Some(TrayAction::SetForceProfile(Some(Profile::Work))),
-                    "profile_personal" => Some(TrayAction::SetForceProfile(Some(Profile::Personal))),
-                    "quit" => Some(TrayAction::Quit),
-                    other => WallpaperStyle::from_id(other).map(TrayAction::SetStyle),
-                };
-                if let Some(act) = action {
-                    let should_show = matches!(act, TrayAction::ShowWindow);
-                    let _ = tx_menu.send(act);
-                    wake_menu(should_show);
-                }
-            }));
-
-            let tx_icon = tx;
-            let wake_icon = wake_ui;
-            TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    let _ = tx_icon.send(TrayAction::ShowWindow);
-                    wake_icon(true);
-                }
-            }));
-
-            let mut mgr = Self {
-                tray,
-                status_items,
-                pause_item,
-                rx,
-                last_version: 0,
-            };
-            mgr.refresh_if_needed(state);
-            Ok(mgr)
         }
 
-        pub fn poll_actions(&self) -> Vec<TrayAction> {
-            let mut out = Vec::new();
-            while let Ok(action) = self.rx.try_recv() {
-                out.push(action);
-            }
-            out
+        pub fn add(&mut self, state: &AppState) -> bool {
+            let nid = self.build_nid(state);
+            let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+            self.added = ok;
+            ok
         }
 
-        pub fn refresh_if_needed(&mut self, state: &AppState) {
-            let ver = state.version();
-            if ver == self.last_version {
+        pub fn update_tooltip(&self, state: &AppState) {
+            if !self.added {
                 return;
             }
-            self.last_version = ver;
+            let nid = self.build_nid(state);
+            let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
+        }
+
+        pub fn remove(&mut self) {
+            if !self.added {
+                return;
+            }
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = TRAY_ICON_ID;
+            let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+            self.added = false;
+        }
+
+        /// Display the native Win32 tray context menu synchronously using `TPM_RETURNCMD`.
+        /// Works reliably whether the main window is hidden or visible.
+        pub fn show_context_menu(&self, state: &AppState) -> Option<TrayAction> {
+            let menu = unsafe { CreatePopupMenu() }.ok()?;
 
             let paused = *lock(&state.is_paused);
-            let fs_paused = *lock(&state.is_fullscreen_paused);
             let settings = lock(&state.settings).clone();
             let monitors = lock(&state.monitors).clone();
             let current = lock(&state.current_wallpapers).clone();
 
-            self.pause_item
-                .set_text(if paused { "继续轮播" } else { "暂停轮播" });
-
-            for (i, item) in self.status_items.iter().enumerate() {
-                if let Some(mon) = monitors.get(i) {
+            // Monitor status lines (disabled info entries).
+            if monitors.is_empty() {
+                append_item(menu, MF_STRING | MF_GRAYED, 0, "未检测到显示器");
+            } else {
+                for mon in monitors.iter().take(4) {
                     let name = current
                         .get(&mon.id)
                         .map(|p| file_name(p))
                         .unwrap_or_else(|| "未设置".into());
-                    item.set_text(format!("屏幕 {}: {}", mon.index, name));
-                } else if i == 0 && monitors.is_empty() {
-                    item.set_text("未检测到显示器");
-                } else {
-                    item.set_text("—");
+                    let label = format!("屏幕 {}: {name}", mon.index);
+                    append_item(menu, MF_STRING | MF_GRAYED, 0, &label);
                 }
             }
 
-            let status_text = if paused {
-                "已暂停"
-            } else if fs_paused {
-                "全屏暂停"
-            } else {
-                "运行中"
-            };
-            let profile_text = if settings.context_rules_enabled {
-                profile_label_zh(Some(crate::context::active_profile(
-                    &settings,
-                    chrono::Local::now(),
-                )))
-            } else {
-                "标准"
-            };
-            let tooltip_lines: Vec<String> = monitors
-                .iter()
-                .take(2)
-                .map(|m| {
-                    let name = current
-                        .get(&m.id)
-                        .map(|p| file_name(p))
-                        .unwrap_or_else(|| "未设置".into());
-                    format!("屏{}: {name}", m.index)
-                })
-                .collect();
+            append_sep(menu);
+            append_item(menu, MF_STRING, CMD_NEXT as usize, "下一张壁纸 (全部)");
+            append_item(menu, MF_STRING, CMD_PREV as usize, "上一张壁纸 (全部)");
+            append_item(
+                menu,
+                MF_STRING,
+                CMD_TOGGLE_PAUSE as usize,
+                if paused { "继续轮播" } else { "暂停轮播" },
+            );
 
-            let mut tooltip = format!("WallpaperSlider — {status_text} ({profile_text})");
-            if !tooltip_lines.is_empty() {
-                tooltip.push('\n');
-                tooltip.push_str(&tooltip_lines.join(" | "));
+            // Wallpaper display style submenu.
+            if let Ok(style_menu) = unsafe { CreatePopupMenu() } {
+                for (idx, style) in WallpaperStyle::all().iter().enumerate() {
+                    let flags = if settings.wallpaper_style == *style {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    append_item(
+                        style_menu,
+                        flags,
+                        (CMD_STYLE_BASE + idx as u32) as usize,
+                        style.display_name_zh(),
+                    );
+                }
+                append_submenu(menu, style_menu, "壁纸显示方式");
             }
-            // Windows Shell_NotifyIconW caps tooltip at 128 UTF-16 chars.
-            let truncated: String = tooltip.chars().take(120).collect();
-            let _ = self.tray.set_tooltip(Some(truncated));
+
+            // Context profile submenu.
+            if let Ok(profile_menu) = unsafe { CreatePopupMenu() } {
+                let current_force = settings.force_mode;
+                append_item(
+                    profile_menu,
+                    if current_force.is_none() {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    CMD_PROFILE_AUTO as usize,
+                    "自动",
+                );
+                append_item(
+                    profile_menu,
+                    if current_force == Some(Profile::Work) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    CMD_PROFILE_WORK as usize,
+                    "强制: 工作",
+                );
+                append_item(
+                    profile_menu,
+                    if current_force == Some(Profile::Personal) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    CMD_PROFILE_PERSONAL as usize,
+                    "强制: 个人",
+                );
+                append_submenu(menu, profile_menu, "情景模式");
+            }
+
+            append_sep(menu);
+            append_item(menu, MF_STRING, CMD_SHOW as usize, "打开主界面");
+            let _ = unsafe { SetMenuDefaultItem(menu, CMD_SHOW, 0) };
+            append_item(menu, MF_STRING, CMD_QUIT as usize, "退出");
+
+            let mut pt = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut pt) };
+            let _ = unsafe { SetForegroundWindow(self.hwnd) };
+
+            let cmd = unsafe {
+                TrackPopupMenu(
+                    menu,
+                    TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                    pt.x,
+                    pt.y,
+                    0,
+                    self.hwnd,
+                    None,
+                )
+            };
+
+            // Required Win32 idiom so clicking outside closes the menu cleanly.
+            let _ = unsafe { PostMessageW(self.hwnd, WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+            let _ = unsafe { DestroyMenu(menu) };
+
+            let id = cmd.0 as u32;
+            match id {
+                0 => None,
+                CMD_SHOW => Some(TrayAction::ShowWindow),
+                CMD_NEXT => Some(TrayAction::NextAll),
+                CMD_PREV => Some(TrayAction::PrevAll),
+                CMD_TOGGLE_PAUSE => Some(TrayAction::TogglePause),
+                CMD_PROFILE_AUTO => Some(TrayAction::SetForceProfile(None)),
+                CMD_PROFILE_WORK => Some(TrayAction::SetForceProfile(Some(Profile::Work))),
+                CMD_PROFILE_PERSONAL => Some(TrayAction::SetForceProfile(Some(Profile::Personal))),
+                CMD_QUIT => Some(TrayAction::Quit),
+                other => {
+                    let styles = WallpaperStyle::all();
+                    if other >= CMD_STYLE_BASE && (other - CMD_STYLE_BASE) < styles.len() as u32 {
+                        Some(TrayAction::SetStyle(styles[(other - CMD_STYLE_BASE) as usize]))
+                    } else {
+                        None
+                    }
+                }
+            }
         }
+
+        fn build_nid(&self, state: &AppState) -> NOTIFYICONDATAW {
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = TRAY_ICON_ID;
+            nid.uFlags = NOTIFY_ICON_DATA_FLAGS(NIF_ICON.0 | NIF_MESSAGE.0 | NIF_TIP.0);
+            nid.uCallbackMessage = WM_TRAYICON;
+            nid.hIcon = self.hicon;
+
+            let tip = build_tooltip(state);
+            let wide: Vec<u16> = OsStr::new(&tip).encode_wide().collect();
+            let copy_len = wide.len().min(nid.szTip.len() - 1);
+            nid.szTip[..copy_len].copy_from_slice(&wide[..copy_len]);
+            nid.szTip[copy_len] = 0;
+
+            nid
+        }
+    }
+
+    impl Drop for WinTray {
+        fn drop(&mut self) {
+            self.remove();
+        }
+    }
+
+    fn build_tooltip(state: &AppState) -> String {
+        let paused = *lock(&state.is_paused);
+        let fs_paused = *lock(&state.is_fullscreen_paused);
+        let settings = lock(&state.settings).clone();
+        let monitors = lock(&state.monitors).clone();
+        let current = lock(&state.current_wallpapers).clone();
+
+        let status = if paused {
+            "已暂停"
+        } else if fs_paused {
+            "全屏暂停"
+        } else {
+            "运行中"
+        };
+        let profile = if settings.context_rules_enabled {
+            profile_label_zh(Some(active_profile(&settings, chrono::Local::now())))
+        } else {
+            "标准"
+        };
+
+        let mut tip = format!("WallpaperSlider — {status} ({profile})");
+        let names: Vec<String> = monitors
+            .iter()
+            .take(2)
+            .map(|m| {
+                let name = current
+                    .get(&m.id)
+                    .map(|p| file_name(p))
+                    .unwrap_or_else(|| "未设置".into());
+                format!("屏{}: {name}", m.index)
+            })
+            .collect();
+        if !names.is_empty() {
+            tip.push('\n');
+            tip.push_str(&names.join(" | "));
+        }
+        tip
+    }
+
+    fn append_item(menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
+        let w = to_wide(text);
+        let _ = unsafe { AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr())) };
+    }
+
+    fn append_sep(menu: HMENU) {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    }
+
+    fn append_submenu(parent: HMENU, child: HMENU, text: &str) {
+        let w = to_wide(text);
+        let _ = unsafe { AppendMenuW(parent, MF_POPUP, child.0 as usize, PCWSTR(w.as_ptr())) };
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 }
 
 #[cfg(target_os = "windows")]
-pub use win_tray::TrayManager;
-
-#[cfg(not(target_os = "windows"))]
-pub struct TrayManager;
-
-#[cfg(not(target_os = "windows"))]
-impl TrayManager {
-    pub fn new(
-        _state: &crate::state::AppState,
-        _wake_ui: std::sync::Arc<dyn Fn(bool) + Send + Sync>,
-    ) -> Result<Self, String> {
-        Ok(Self)
-    }
-
-    pub fn poll_actions(&self) -> Vec<TrayAction> {
-        Vec::new()
-    }
-
-    pub fn refresh_if_needed(&mut self, _state: &crate::state::AppState) {}
-}
+pub use win_tray::{load_app_icon, WinTray, WM_APP_STATE_UPDATED, WM_TRAYICON};

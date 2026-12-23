@@ -17,6 +17,7 @@ use crate::wallpaper::{create_backend, MonitorInfo, WallpaperBackend};
 
 const HISTORY_LIMIT: usize = 50;
 const MAX_ATTEMPTS: usize = 8;
+const FULLSCREEN_RECHECK_SECS: u64 = 15;
 
 /// Refresh active monitor metadata and populate missing current wallpaper entries
 /// from the OS so the UI displays current wallpaper names right after startup.
@@ -26,6 +27,7 @@ pub fn refresh_monitors(state: &AppState, backend: &dyn WallpaperBackend) -> Vec
         Err(err) => {
             logging::error(format!("列出显示器失败: {err}"));
             *lock(&state.last_error) = Some(err);
+            state.bump_version();
             return lock(&state.monitors).clone();
         }
     };
@@ -78,6 +80,7 @@ pub fn apply_style_now(
     let _ = crate::settings::save_settings(&updated);
     *lock(&state.last_error) = None;
     state.bump_version();
+    state.notify_scheduler();
     logging::info(format!("壁纸显示方式已切换: {}", style.display_name_zh()));
     Ok(())
 }
@@ -133,10 +136,12 @@ pub fn advance_all(state: &AppState, backend: &dyn WallpaperBackend, from_manual
         *lock(&state.last_error) = None;
         *lock(&state.last_change) = Instant::now();
         state.bump_version();
+        state.notify_scheduler();
         true
     } else {
         *lock(&state.last_change) = Instant::now();
         state.bump_version();
+        state.notify_scheduler();
         false
     }
 }
@@ -209,6 +214,7 @@ pub fn advance_single_monitor(
     *lock(&state.last_error) = None;
     *lock(&state.last_change) = Instant::now();
     state.bump_version();
+    state.notify_scheduler();
     logging::info(format!(
         "显示器 {} 已切换壁纸: {}",
         monitor.index,
@@ -465,6 +471,7 @@ fn apply_snapshot(
         *lock(&state.last_error) = None;
         *lock(&state.last_change) = Instant::now();
         state.bump_version();
+        state.notify_scheduler();
         logging::info(if is_undo {
             "已恢复上一组壁纸"
         } else {
@@ -653,31 +660,53 @@ fn pop_valid_snapshot_from(
     None
 }
 
-/// Start the background rotation thread.
+/// Start the event-driven background rotation thread (~0% CPU while idle).
+/// Blocks on `state.scheduler_wake` until either the exact rotation deadline
+/// elapses or settings/pause state changes.
 pub fn spawn_scheduler(state: Arc<AppState>, on_update: Arc<dyn Fn() + Send + Sync>) {
     let _ = thread::Builder::new()
         .name("wallpaperslider-scheduler".into())
         .spawn(move || loop {
-            thread::sleep(Duration::from_secs(1));
-            let state_ref = &state;
-            let on_update_ref = &on_update;
-            if catch_unwind(AssertUnwindSafe(|| {
-                scheduler_tick(state_ref, on_update_ref.as_ref());
+            let wait_time = catch_unwind(AssertUnwindSafe(|| {
+                scheduler_step(&state, on_update.as_ref())
             }))
-            .is_err()
-            {
-                logging::error("调度器 tick 发生 panic（详见上方 PANIC 日志）");
+            .unwrap_or_else(|_| {
+                logging::error("调度器发生 panic（详见上方 PANIC 日志）");
+                Some(Duration::from_secs(FULLSCREEN_RECHECK_SECS))
+            });
+
+            let (wake_lock, cvar) = &state.scheduler_wake;
+            let guard = wake_lock.lock().unwrap_or_else(|p| p.into_inner());
+            match wait_time {
+                Some(dur) => {
+                    let _ = cvar.wait_timeout(guard, dur);
+                }
+                None => {
+                    let _ = cvar.wait(guard);
+                }
             }
         });
 }
 
-fn scheduler_tick(state: &AppState, on_update: &dyn Fn()) {
-    let manually_paused = *lock(&state.is_paused);
-    if manually_paused {
-        return;
+/// Run one scheduler check and return the duration to sleep (`None` = sleep until woken).
+fn scheduler_step(state: &AppState, on_update: &dyn Fn()) -> Option<Duration> {
+    if *lock(&state.is_paused) {
+        return None;
     }
 
     let settings = lock(&state.settings).clone();
+    let has_any_folder = !active_pool(&settings, chrono::Local::now()).is_empty()
+        || settings.monitor_folders.values().any(|v| !v.trim().is_empty());
+    if !has_any_folder {
+        return None;
+    }
+
+    let interval = Duration::from_secs((settings.interval_minutes.max(1) as u64) * 60);
+    let elapsed = lock(&state.last_change).elapsed();
+    if elapsed < interval {
+        return Some(interval.saturating_sub(elapsed));
+    }
+
     let fullscreen = settings.pause_on_fullscreen && is_fullscreen_active();
     let prev_fs = {
         let mut fs_flag = lock(&state.is_fullscreen_paused);
@@ -695,32 +724,25 @@ fn scheduler_tick(state: &AppState, on_update: &dyn Fn()) {
         on_update();
     }
     if fullscreen {
-        return;
+        return Some(Duration::from_secs(FULLSCREEN_RECHECK_SECS));
     }
 
-    let has_any_folder = !active_pool(&settings, chrono::Local::now()).is_empty()
-        || settings.monitor_folders.values().any(|v| !v.trim().is_empty());
-    if !has_any_folder {
-        return;
-    }
-
-    let interval_secs = (settings.interval_minutes.max(1) as u64) * 60;
-    let elapsed = lock(&state.last_change).elapsed().as_secs();
-    if elapsed >= interval_secs {
-        match create_backend() {
-            Ok(backend) => {
-                advance_all(state, &backend, false);
-                on_update();
-            }
-            Err(err) => {
-                logging::error(format!("创建壁纸后端失败: {err}"));
-                *lock(&state.last_error) = Some(err);
-                *lock(&state.last_change) = Instant::now();
-                state.bump_version();
-                on_update();
-            }
+    match create_backend() {
+        Ok(backend) => {
+            advance_all(state, &backend, false);
+            on_update();
+        }
+        Err(err) => {
+            logging::error(format!("创建壁纸后端失败: {err}"));
+            *lock(&state.last_error) = Some(err);
+            *lock(&state.last_change) = Instant::now();
+            state.bump_version();
+            on_update();
         }
     }
+
+    let next_interval = Duration::from_secs((lock(&state.settings).interval_minutes.max(1) as u64) * 60);
+    Some(next_interval)
 }
 
 #[cfg(test)]
