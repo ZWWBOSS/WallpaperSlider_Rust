@@ -1,7 +1,10 @@
 # WallpaperSlider_Rust
 
 基于 [ShufflePaper](https://github.com/jcsm/ShufflePaper) 的理念，使用 **纯原生 Win32 + Rust**（无 Node.js、无 WebView2、无 OpenGL/GPU 上下文）重构的极致轻量化 Windows 壁纸轮播工具。
+性能表现: 常驻内存1M左右
 <img width="1252" height="113" alt="Argus_2026-12-23_15-50-56" src="https://github.com/user-attachments/assets/a4d1f166-3253-474b-9400-5fd08872ed68" />
+
+主界面
 <img width="1002" height="1086" alt="WallpaperSlider_2026-12-23_15-50-14" src="https://github.com/user-attachments/assets/957cb63c-60d4-429e-9407-26a5eac069bb" />
 
 
