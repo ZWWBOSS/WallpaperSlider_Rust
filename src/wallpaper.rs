@@ -403,16 +403,30 @@ mod win {
                 .map(|p| normalize_wallpaper_path(&p.to_string_lossy()))
                 .unwrap_or(clean_path);
 
-            set_desktop_tile_mode()?;
+            set_desktop_span_mode(&abs_path)?;
+
+            // When IDesktopWallpaper COM is available (e.g. rustyfiles shell_desktop_cover),
+            // sync Position::Span and the composite path to COM as well so COM readers see
+            // the exact spanned image immediately.
+            if let Some(wp) = &self.wallpaper {
+                let path_w = to_wide(&abs_path);
+                let _ = unsafe { wp.SetPosition(DWPOS_SPAN) };
+                let _ = unsafe { wp.SetWallpaper(PCWSTR::null(), PCWSTR(path_w.as_ptr())) };
+            }
+
             set_wallpaper_spi(&abs_path)?;
-            logging::info(format!("已通过多屏合成平铺模式应用壁纸: {abs_path}"));
+            logging::info(format!(
+                "已通过多屏跨区合成模式 (Span 22/0) 应用壁纸: {abs_path}"
+            ));
             Ok(())
         }
     }
 
-    /// Configure `HKCU\Control Panel\Desktop` for tiled wallpaper origin `(0, 0)`
-    /// so a virtual-desktop composite BMP maps each region to its monitor verbatim.
-    fn set_desktop_tile_mode() -> Result<(), String> {
+    /// Configure `HKCU\Control Panel\Desktop` for `Span` mode (`WallpaperStyle=22`,
+    /// `TileWallpaper=0`, `WallPaper=<abs_path>`) so Windows Explorer and third-party
+    /// shells (such as `gelenmedya/rustyfiles`) map each region of the composite BMP
+    /// to its exact monitor rectangle from `(min_x, min_y)`.
+    fn set_desktop_span_mode(abs_path: &str) -> Result<(), String> {
         use windows::Win32::System::Registry::{
             RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
             REG_SZ,
@@ -452,11 +466,13 @@ mod win {
             }
         };
 
-        let r1 = set_str("WallpaperStyle", "0");
-        let r2 = set_str("TileWallpaper", "1");
+        let r1 = set_str("WallpaperStyle", "22");
+        let r2 = set_str("TileWallpaper", "0");
+        let r3 = set_str("WallPaper", abs_path);
         let _ = unsafe { RegCloseKey(hkey) };
         r1?;
         r2?;
+        r3?;
         Ok(())
     }
 

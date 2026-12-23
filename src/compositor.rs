@@ -13,10 +13,12 @@ use crate::wallpaper::MonitorInfo;
 static USE_SLOT_B: AtomicBool = AtomicBool::new(false);
 
 /// Composite per-monitor wallpaper assignments into a single virtual-desktop BMP
-/// aligned with Windows' tiled wallpaper origin `(0, 0)`.
+/// laid out directly from `(min_x, min_y)` for Windows `Span` mode (`WallpaperStyle=22`,
+/// `TileWallpaper=0`).
 ///
-/// Alternates between `composite_a.bmp` and `composite_b.bmp` so Windows
-/// `SPI_SETDESKWALLPAPER` always detects a path change and refreshes immediately.
+/// Writes atomically via a temporary file and alternates between `composite_a.bmp`
+/// and `composite_b.bmp` so Windows `SPI_SETDESKWALLPAPER` and shell watchers
+/// (such as `rustyfiles`) always see a complete, refreshed image.
 pub fn compose_wallpaper(
     monitors: &[MonitorInfo],
     assignments: &HashMap<String, String>,
@@ -32,20 +34,25 @@ pub fn compose_wallpaper(
     fs::create_dir_all(&out_dir).map_err(|e| format!("创建合成壁纸缓存目录失败: {e}"))?;
 
     let use_b = USE_SLOT_B.fetch_xor(true, Ordering::Relaxed);
-    let filename = if use_b {
-        "composite_b.bmp"
+    let (tmp_name, filename) = if use_b {
+        ("composite_b.tmp", "composite_b.bmp")
     } else {
-        "composite_a.bmp"
+        ("composite_a.tmp", "composite_a.bmp")
     };
+    let tmp_path = out_dir.join(tmp_name);
     let out_path = out_dir.join(filename);
 
     canvas
-        .save_with_format(&out_path, ImageFormat::Bmp)
-        .map_err(|e| format!("保存合成壁纸失败 ({}): {e}", out_path.display()))?;
+        .save_with_format(&tmp_path, ImageFormat::Bmp)
+        .map_err(|e| format!("保存临时合成壁纸失败 ({}): {e}", tmp_path.display()))?;
+    // Remove previous destination before rename on Windows to guarantee replacement.
+    let _ = fs::remove_file(&out_path);
+    fs::rename(&tmp_path, &out_path)
+        .map_err(|e| format!("写入合成壁纸失败 ({}): {e}", out_path.display()))?;
 
     let path_str = out_path.to_string_lossy().into_owned();
     logging::info(format!(
-        "已生成多屏合成壁纸: {path_str} ({}x{}, {} 台显示器, 样式={})",
+        "已生成多屏 Span 合成壁纸: {path_str} ({}x{}, {} 台显示器, 样式={})",
         canvas.width(),
         canvas.height(),
         monitors.len(),
@@ -61,6 +68,10 @@ fn composite_dir() -> PathBuf {
 }
 
 /// Core virtual-desktop compositor separated from disk I/O for unit testing.
+///
+/// Places each monitor directly at `(m.left - min_x, m.top - min_y)` matching
+/// Windows `DWPOS_SPAN` (`WallpaperStyle=22`, `TileWallpaper=0`) and
+/// `rustyfiles`'s `Position::Span` virtual-screen crop math 1:1.
 pub fn compose_to_canvas(
     monitors: &[MonitorInfo],
     assignments: &HashMap<String, String>,
@@ -81,7 +92,6 @@ pub fn compose_to_canvas(
 
     let canvas_w = (max_x.saturating_sub(min_x)).max(1) as u32;
     let canvas_h = (max_y.saturating_sub(min_y)).max(1) as u32;
-    let mut canvas = RgbImage::new(canvas_w, canvas_h);
 
     if style == WallpaperStyle::Span {
         let first_path = monitors
@@ -90,11 +100,10 @@ pub fn compose_to_canvas(
             .or_else(|| assignments.values().next())
             .ok_or_else(|| "跨区模式没有可用的壁纸图片".to_string())?;
         let img = load_rgb(first_path, canvas_w, canvas_h)?;
-        let fitted = render_for_rect(&img, canvas_w, canvas_h, WallpaperStyle::Fill);
-        blit_wrapped(&mut canvas, &fitted, min_x, min_y);
-        return Ok(canvas);
+        return Ok(render_for_rect(&img, canvas_w, canvas_h, WallpaperStyle::Fill));
     }
 
+    let mut canvas = RgbImage::new(canvas_w, canvas_h);
     let mut rendered_any = false;
     for monitor in monitors {
         let Some(raw_path) = assignments.get(&monitor.id) else {
@@ -114,7 +123,9 @@ pub fn compose_to_canvas(
             }
         };
         let rendered = render_for_rect(&img, monitor.width, monitor.height, style);
-        blit_wrapped(&mut canvas, &rendered, monitor.left, monitor.top);
+        let dst_x = (monitor.left.saturating_sub(min_x)).max(0) as u32;
+        let dst_y = (monitor.top.saturating_sub(min_y)).max(0) as u32;
+        copy_rect(&mut canvas, &rendered, dst_x, dst_y);
         rendered_any = true;
     }
 
@@ -213,7 +224,8 @@ fn copy_rect(dst: &mut RgbImage, src: &RgbImage, dst_x: u32, dst_y: u32) {
     let dst_w = dst.width() as usize;
     let src_w = src.width() as usize;
     let copy_w = src_w.min(dst_w.saturating_sub(dst_x as usize));
-    let copy_h = (src.height() as usize).min((dst.height() as usize).saturating_sub(dst_y as usize));
+    let copy_h =
+        (src.height() as usize).min((dst.height() as usize).saturating_sub(dst_y as usize));
     let dst_buf = dst.as_mut();
     let src_buf = src.as_raw();
     let row_bytes = copy_w * 3;
@@ -221,45 +233,6 @@ fn copy_rect(dst: &mut RgbImage, src: &RgbImage, dst_x: u32, dst_y: u32) {
         let s_off = row * src_w * 3;
         let d_off = ((dst_y as usize + row) * dst_w + dst_x as usize) * 3;
         dst_buf[d_off..d_off + row_bytes].copy_from_slice(&src_buf[s_off..s_off + row_bytes]);
-    }
-}
-
-/// Blit `tile` onto `canvas` at virtual desktop coordinates `(vx, vy)`,
-/// wrapping modulo `(canvas_w, canvas_h)` so negative coordinates match
-/// Windows' tiled wallpaper origin `(0, 0)`.
-pub fn blit_wrapped(canvas: &mut RgbImage, tile: &RgbImage, vx: i32, vy: i32) {
-    let cw = canvas.width() as usize;
-    let ch = canvas.height() as usize;
-    let tw = tile.width() as usize;
-    let th = tile.height() as usize;
-    if cw == 0 || ch == 0 || tw == 0 || th == 0 {
-        return;
-    }
-
-    let cw_i = cw as i32;
-    let ch_i = ch as i32;
-    let start_x = vx.rem_euclid(cw_i) as usize;
-    let copy_tw = tw.min(cw);
-    let first_len = copy_tw.min(cw - start_x);
-    let second_len = copy_tw.saturating_sub(first_len);
-
-    let canvas_buf = canvas.as_mut();
-    let tile_buf = tile.as_raw();
-
-    for dy in 0..th.min(ch) {
-        let ty = vy.saturating_add(dy as i32).rem_euclid(ch_i) as usize;
-        let src_row_off = dy * tw * 3;
-        let dst_row_off = ty * cw * 3;
-
-        let first_bytes = first_len * 3;
-        canvas_buf[dst_row_off + start_x * 3..dst_row_off + start_x * 3 + first_bytes]
-            .copy_from_slice(&tile_buf[src_row_off..src_row_off + first_bytes]);
-
-        if second_len > 0 {
-            let second_bytes = second_len * 3;
-            canvas_buf[dst_row_off..dst_row_off + second_bytes]
-                .copy_from_slice(&tile_buf[src_row_off + first_bytes..src_row_off + first_bytes + second_bytes]);
-        }
     }
 }
 
@@ -287,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_monitor_negative_coordinates_wrap_correctly() {
+    fn dual_monitor_negative_coordinates_span_layout() {
         let dir = temp_dir("neg");
         let left_img = make_solid_png(&dir, "left_red.png", 10, 10, [255, 0, 0]);
         let right_img = make_solid_png(&dir, "right_blue.png", 10, 10, [0, 0, 255]);
@@ -319,10 +292,10 @@ mod tests {
 
         let canvas = compose_to_canvas(&monitors, &map, WallpaperStyle::Fill).unwrap();
         assert_eq!((canvas.width(), canvas.height()), (200, 50));
-        // Primary monitor at (0,0) sits in [0..100).
-        assert_eq!(canvas.get_pixel(10, 10).0, [0, 0, 255]);
-        // Left monitor at (-100,0) wraps to [100..200).
-        assert_eq!(canvas.get_pixel(110, 10).0, [255, 0, 0]);
+        // Left monitor at (-100,0) maps directly to [0..100) (left - min_x = 0).
+        assert_eq!(canvas.get_pixel(10, 10).0, [255, 0, 0]);
+        // Primary monitor at (0,0) maps directly to [100..200) (left - min_x = 100).
+        assert_eq!(canvas.get_pixel(110, 10).0, [0, 0, 255]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -409,17 +382,14 @@ mod tests {
         for style in WallpaperStyle::all() {
             let canvas = compose_to_canvas(&monitors, &map, *style).unwrap();
             assert_eq!((canvas.width(), canvas.height()), (200, 100));
-            // Center of monitor 1 must be colored in all styles.
             assert_eq!(canvas.get_pixel(50, 50).0, [20, 140, 220], "style={style:?}");
         }
 
-        // Fit leaves black letterbox bars at top/bottom for a 2:1 image inside 1:1 monitor.
         let src = RgbImage::from_pixel(40, 20, Rgb([20, 140, 220]));
         let fit = render_for_rect(&src, 100, 100, WallpaperStyle::Fit);
         assert_eq!(fit.get_pixel(50, 2).0, [0, 0, 0]);
         assert_eq!(fit.get_pixel(50, 50).0, [20, 140, 220]);
 
-        // Center leaves black border around smaller unscaled image.
         let center = render_for_rect(&src, 100, 100, WallpaperStyle::Center);
         assert_eq!(center.get_pixel(5, 5).0, [0, 0, 0]);
         assert_eq!(center.get_pixel(50, 50).0, [20, 140, 220]);

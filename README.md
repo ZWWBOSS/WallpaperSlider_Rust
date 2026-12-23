@@ -18,7 +18,7 @@
   - 支持 `TaskbarCreated` 消息，资源管理器重启后自动恢复托盘图标。
 - **双屏 / 三屏 / 多屏不同壁纸**
   - 主枚举使用 Windows `IDesktopWallpaper` COM 接口；当驱动或系统导致 `GetMonitorRECT` / `GetMonitorDevicePathCount` 异常时，自动通过 `EnumDisplayMonitors` + `GetMonitorInfoW` + `EnumDisplayDevicesW` 回退识别全部活动显示器，并在日志中输出完整诊断信息。
-  - **第三方桌面/Shell 兼容（多屏合成引擎）**：当第三方桌面替代了 `explorer.exe`（导致 `IDesktopWallpaper` 不可用，或该 Shell 只响应 `SPI_SETDESKWALLPAPER`）时，自动将各屏幕壁纸按所选显示方式与真实虚拟桌面坐标（支持负坐标、不同分辨率、2/3/N 屏）合成为单张平铺原点对齐的 BMP（`composite_a.bmp` / `composite_b.bmp` 交替写入），并通过 `WallpaperStyle=0` + `TileWallpaper=1` 应用到桌面，无需给第三方 Shell 装插件即可实现每屏不同壁纸。也可在界面中手动勾选 **「第三方桌面兼容模式 (合成多屏大图)」** 强制启用。
+  - **第三方桌面/Shell 兼容（多屏跨区合成引擎，兼容 [rustyfiles](https://github.com/gelenmedya/rustyfiles)）**：当第三方桌面替代了 `explorer.exe`（或 `rustyfiles` 启用 Shell 模式读取全局壁纸并按显示器裁剪时），自动将各屏幕壁纸按所选显示方式与真实虚拟桌面坐标 `(m.left - min_x, m.top - min_y)`（支持负坐标、不同分辨率、2/3/N 屏）合成为单张虚拟桌面 BMP（原子写入并交替使用 `composite_a.bmp` / `composite_b.bmp`），以 **`Span` 跨区模式（`WallpaperStyle=22`、`TileWallpaper=0`）** 写入注册表、同步 `IDesktopWallpaper` COM 并发送 `WM_SETTINGCHANGE (0x14)` 通知，与 Windows Explorer 和 `rustyfiles` 的 `Position::Span` 算法 1:1 对齐。也可在界面中手动勾选 **「第三方桌面兼容模式 (合成多屏大图)」** 强制启用。
   - 支持 **独立模式（每屏不同壁纸）** 与 **同步模式（所有屏幕相同壁纸）**。
   - 支持为每台显示器单独设置 **独立壁纸目录**（留空则回退到主目录或情景目录）。
   - 支持对单个屏幕单独「换一张」或「定位」文件。
