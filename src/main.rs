@@ -4,10 +4,9 @@ use std::sync::Arc;
 
 use wallpaper_slider::autostart;
 use wallpaper_slider::logging;
-use wallpaper_slider::scheduler::spawn_scheduler;
 use wallpaper_slider::settings::load_settings;
 use wallpaper_slider::state::AppState;
-use wallpaper_slider::ui::{default_window_size, window_icon, WallpaperApp};
+use wallpaper_slider::ui::run_app;
 
 #[cfg(target_os = "windows")]
 fn ensure_single_instance() -> Option<isize> {
@@ -33,19 +32,18 @@ fn ensure_single_instance() -> Option<isize> {
     Some(0)
 }
 
-fn main() -> eframe::Result<()> {
+fn main() {
     logging::install_panic_hook();
 
     let _instance_guard = match ensure_single_instance() {
         Some(h) => h,
         None => {
             logging::info("检测到已有实例在运行，退出新实例");
-            return Ok(());
+            return;
         }
     };
 
     let mut settings = load_settings();
-    // Keep checkbox state accurate against actual registry state on startup.
     if cfg!(target_os = "windows") {
         settings.autostart = autostart::is_autostart_enabled();
     }
@@ -59,31 +57,5 @@ fn main() -> eframe::Result<()> {
     ));
 
     let state = Arc::new(AppState::new(settings));
-
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("WallpaperSlider")
-        .with_inner_size(default_window_size())
-        .with_min_inner_size([540.0, 480.0]);
-    if let Some(icon) = window_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    let app_state = Arc::clone(&state);
-    eframe::run_native(
-        "WallpaperSlider",
-        options,
-        Box::new(move |cc| {
-            let repaint_ctx = cc.egui_ctx.clone();
-            let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                repaint_ctx.request_repaint();
-            });
-            spawn_scheduler(Arc::clone(&app_state), on_update);
-            Ok(Box::new(WallpaperApp::new(cc, app_state)))
-        }),
-    )
+    run_app(state);
 }

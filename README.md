@@ -1,43 +1,40 @@
 # WallpaperSlider_Rust
 
-基于 [ShufflePaper](https://github.com/jcsm/ShufflePaper) 的理念，使用 **纯 Rust**（无 Node.js、无 WebView2）重构的轻量化 Windows 壁纸轮播工具，原生支持 **双屏 / 三屏 / 多屏独立不同壁纸**、**当前壁纸名称显示** 以及 **壁纸显示方式设置**。
+基于 [ShufflePaper](https://github.com/jcsm/ShufflePaper) 的理念，使用 **纯原生 Win32 + Rust**（无 Node.js、无 WebView2、无 OpenGL/GPU 上下文）重构的极致轻量化 Windows 壁纸轮播工具。
 
 ## 核心特性
 
-- **纯 Rust 轻量化架构**
-  - 使用 `eframe` / `egui` 原生 GUI + Windows 原生 `IDesktopWallpaper` COM 接口 + 原生系统托盘（`tray-icon`）与原生文件夹选择框（`rfd`）。
-  - 无需安装 Node.js 或 WebView2 运行时，编译产物为单一 `.exe`。
+- **极致轻量（目标内存 < 10 MB，后台空载 CPU ≈ 0%）**
+  - 移除 `eframe`/`egui` GPU 渲染引擎和 `tray-icon` 抽象层，直接使用原生 Win32 GUI（Common Controls v6 + Per-Monitor DPI v2）与原生 `Shell_NotifyIconW` 系统托盘。
+  - **事件驱动调度**：后台线程基于 `Condvar` 精确休眠到下一次切换时间点（暂停或未配置目录时零唤醒）。
+  - 关闭主窗口最小化到托盘后自动停止 UI 倒计时定时器，并调用 `SetProcessWorkingSetSize` 回收工作集内存。
+- **可靠的系统托盘交互**
+  - **左键双击**托盘图标直接打开并聚焦主界面。
+  - **右键菜单**基于同步 `TrackPopupMenu(..., TPM_RETURNCMD)`，在主窗口隐藏或显示状态下均 100% 响应：
+    - 顶部实时显示各屏幕当前壁纸文件名；
+    - 下一张 / 上一张 / 暂停或继续轮播；
+    - 子菜单一键切换「壁纸显示方式」与「情景模式」；
+    - 打开主界面 / 退出。
+  - 支持 `TaskbarCreated` 消息，资源管理器重启后自动恢复托盘图标。
 - **双屏 / 三屏 / 多屏不同壁纸**
+  - 主枚举使用 Windows `IDesktopWallpaper` COM 接口；当驱动或系统导致 `GetMonitorRECT` / `GetMonitorDevicePathCount` 异常时，自动通过 `EnumDisplayMonitors` + `GetMonitorInfoW` + `EnumDisplayDevicesW` 回退识别全部活动显示器，并在日志中输出完整诊断信息。
   - 支持 **独立模式（每屏不同壁纸）** 与 **同步模式（所有屏幕相同壁纸）**。
-  - 通过 Windows `IDesktopWallpaper` COM 接口精准枚举每台活动显示器（自动过滤未连接显示器），独立设置壁纸。
-  - 支持为每一台显示器单独指定 **独立壁纸目录**（留空则自动回退到主目录或当前情景目录）。
-  - 独立模式下同一轮优先为不同屏幕分配不重复的壁纸。
-  - 支持对单个屏幕单独点击「换一张」或「定位文件」。
+  - 支持为每台显示器单独设置 **独立壁纸目录**（留空则回退到主目录或情景目录）。
+  - 支持对单个屏幕单独「换一张」或「定位」文件。
 - **显示当前壁纸名称**
-  - 主界面按显示器逐一显示当前正在使用的壁纸文件名（悬停可查看完整路径）。
-  - 系统托盘右键菜单顶部实时显示各屏幕当前壁纸名称，托盘提示也会同步更新。
+  - 主界面按显示器卡片实时显示当前使用的壁纸文件名。
+  - 托盘悬停 tooltip 与右键菜单顶部实时同步各屏幕当前壁纸名称。
 - **壁纸显示方式设置**
-  - 支持 Windows 全部 6 种显示方式，切换后立即生效：
-    - `填充 (Fill)`
-    - `适应 (Fit)`
-    - `拉伸 (Stretch)`
-    - `平铺 (Tile)`
-    - `居中 (Center)`
-    - `跨区 (Span)`（单张宽幅壁纸横跨多屏）
-  - 主界面和系统托盘右键菜单均可随时切换。
-- **继承自 ShufflePaper 的实用功能**
-  - 随机不重复（洗牌袋算法，全部展示一遍前不重复）与顺序轮播。
-  - 轮播间隔支持 1 分钟至 24 小时预设及自定义分钟数（1~10080 分钟）。
-  - 多屏快照式「上一张 / 下一张」撤销与重做历史（最多 50 组）。
-  - 支持 `jpg`、`jpeg`、`png`、`bmp`、`webp` 及 `svg`（自动按目标显示器分辨率渲染并缓存为 PNG）。
-  - 可选递归扫描子文件夹。
-  - 全屏应用自动暂停（游戏 / 视频 / 演示模式，基于 `SHQueryUserNotificationState`）。
-  - 情景规则（工作 / 个人时段自动切换目录，支持强制覆盖）。
-  - Windows 开机自启动（注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
-  - 关闭窗口自动最小化到系统托盘，单实例运行保护。
-  - 持久化滚动日志：`%LOCALAPPDATA%\WallpaperSlider\logs\wallpaperslider.log`。
+  - 支持 Windows 全部 6 种显示方式，切换立即生效：
+    - `填充 (Fill)`、`适应 (Fit)`、`拉伸 (Stretch)`、`平铺 (Tile)`、`居中 (Center)`、`跨区 (Span)`。
+- **继承自 ShufflePaper 的功能**
+  - 随机不重复（洗牌袋算法）与顺序轮播。
+  - 轮播间隔支持 1 分钟～24 小时预设及自定义分钟数（1～10080）。
+  - 多屏快照式「上一张 / 下一张」撤销与重做（最多 50 组）。
+  - 支持 `jpg`、`jpeg`、`png`、`bmp`、`webp` 及 `svg`（`resvg 0.45` 按显示器分辨率渲染并缓存为 PNG）。
+  - 可选扫描子文件夹、全屏应用自动暂停、情景规则（工作 / 个人时段目录切换）、开机自启动、单实例保护及滚动日志。
 
-## 配置文件与日志路径
+## 路径说明
 
 - **配置文件**：`%APPDATA%\WallpaperSlider\settings.json`
 - **日志文件**：`%LOCALAPPDATA%\WallpaperSlider\logs\wallpaperslider.log`
@@ -45,23 +42,20 @@
 
 ## 构建方式
 
-### 在 Windows 上构建（推荐）
-
-需要安装 Rust 工具链（`stable-x86_64-pc-windows-msvc`）及 Visual Studio Build Tools：
+在 Windows（需安装 Rust 与 Visual Studio Build Tools）下运行：
 
 ```powershell
-# 运行单元测试
 cargo test --lib
-
-# 构建发布版单文件 exe
 cargo build --release
 ```
 
-编译产物位于 `target\release\wallpaper-slider.exe`。
+产物位于 `target\release\wallpaper-slider.exe`。
 
-### 通过 GitHub Actions 自动构建
+重新生成应用图标可执行：
 
-推送到 `main` 分支或手动触发 `Build Windows Release` workflow，即可在 Actions Artifacts 中下载 `wallpaper-slider.exe`。
+```powershell
+cargo run --example gen_icon
+```
 
 ## 许可
 

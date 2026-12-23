@@ -57,9 +57,15 @@ pub fn normalize_wallpaper_path(path: &str) -> String {
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
+    use crate::logging;
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{BOOL, LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW, HDC, HMONITOR,
+        MONITORINFO, MONITORINFOEXW,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_APARTMENTTHREADED,
@@ -68,6 +74,13 @@ mod win {
         DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FILL,
         DWPOS_FIT, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendNotifyMessageW, SystemParametersInfoW, HWND_BROADCAST, SPIF_UPDATEINIFILE,
+        SPI_SETDESKWALLPAPER, WM_SETTINGCHANGE,
+    };
+
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
+    const EDD_GET_DEVICE_INTERFACE_NAME_FLAG: u32 = 0x0000_0001;
 
     struct ComGuard {
         initialized: bool,
@@ -96,17 +109,35 @@ mod win {
         }
     }
 
+    struct Win32Display {
+        device_name: String,
+        device_id: String,
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+        is_primary: bool,
+    }
+
     pub struct WindowsWallpaperBackend {
         _com: ComGuard,
-        wallpaper: IDesktopWallpaper,
+        wallpaper: Option<IDesktopWallpaper>,
     }
 
     impl WindowsWallpaperBackend {
         pub fn new() -> Result<Self, String> {
             let com = ComGuard::init()?;
-            let wallpaper: IDesktopWallpaper =
-                unsafe { CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL) }
-                    .map_err(|e| format!("创建 IDesktopWallpaper COM 对象失败: {e}"))?;
+            let wallpaper = match unsafe {
+                CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL)
+            } {
+                Ok(wp) => Some(wp),
+                Err(e) => {
+                    logging::error(format!(
+                        "创建 IDesktopWallpaper COM 对象失败（将使用 Win32 回退模式）: {e}"
+                    ));
+                    None
+                }
+            };
             Ok(Self {
                 _com: com,
                 wallpaper,
@@ -116,61 +147,150 @@ mod win {
 
     impl WallpaperBackend for WindowsWallpaperBackend {
         fn list_monitors(&self) -> Result<Vec<MonitorInfo>, String> {
-            let count = unsafe { self.wallpaper.GetMonitorDevicePathCount() }
-                .map_err(|e| format!("获取显示器数量失败: {e}"))?;
+            let win32_displays = enumerate_win32_displays();
+            logging::info(format!(
+                "EnumDisplayMonitors 检测到 {} 台活动显示器",
+                win32_displays.len()
+            ));
 
-            let mut monitors = Vec::new();
-            for i in 0..count {
-                let raw_id: PWSTR = match unsafe { self.wallpaper.GetMonitorDevicePathAt(i) } {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                let id = pwstr_to_string(raw_id);
-                unsafe { CoTaskMemFree(Some(raw_id.0 as *const _)) };
+            let mut com_raw_paths: Vec<String> = Vec::new();
+            let mut com_monitors: Vec<MonitorInfo> = Vec::new();
 
-                if id.is_empty() {
-                    continue;
+            if let Some(wp) = &self.wallpaper {
+                match unsafe { wp.GetMonitorDevicePathCount() } {
+                    Ok(count) => {
+                        logging::info(format!(
+                            "IDesktopWallpaper::GetMonitorDevicePathCount() = {count}"
+                        ));
+                        for i in 0..count {
+                            let raw_id: PWSTR = match unsafe { wp.GetMonitorDevicePathAt(i) } {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    logging::error(format!(
+                                        "GetMonitorDevicePathAt({i}) 失败: {err}"
+                                    ));
+                                    continue;
+                                }
+                            };
+                            let id = pwstr_to_string(raw_id);
+                            unsafe { CoTaskMemFree(Some(raw_id.0 as *const _)) };
+
+                            if id.is_empty() {
+                                logging::info(format!("显示器路径[{i}] 为空，跳过"));
+                                continue;
+                            }
+
+                            com_raw_paths.push(id.clone());
+
+                            let id_w = to_wide(&id);
+                            match unsafe { wp.GetMonitorRECT(PCWSTR(id_w.as_ptr())) } {
+                                Ok(rect) => {
+                                    let w = rect.right - rect.left;
+                                    let h = rect.bottom - rect.top;
+                                    logging::info(format!(
+                                        "显示器[{i}] id={id} rect=({},{},{},{}) size={w}x{h}",
+                                        rect.left, rect.top, rect.right, rect.bottom
+                                    ));
+                                    if w > 0 && h > 0 {
+                                        com_monitors.push(MonitorInfo {
+                                            id,
+                                            index: 0,
+                                            width: w as u32,
+                                            height: h as u32,
+                                            left: rect.left,
+                                            top: rect.top,
+                                            is_primary: rect.left == 0 && rect.top == 0,
+                                        });
+                                    }
+                                }
+                                Err(err) => {
+                                    logging::error(format!(
+                                        "GetMonitorRECT({id}) 失败: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        logging::error(format!(
+                            "IDesktopWallpaper::GetMonitorDevicePathCount 失败: {err}"
+                        ));
+                    }
                 }
-
-                let id_w = to_wide(&id);
-                let rect = match unsafe { self.wallpaper.GetMonitorRECT(PCWSTR(id_w.as_ptr())) } {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-
-                let w = rect.right - rect.left;
-                let h = rect.bottom - rect.top;
-                // Disconnected monitors report an empty RECT (0,0,0,0).
-                if w <= 0 || h <= 0 {
-                    continue;
-                }
-
-                monitors.push(MonitorInfo {
-                    id,
-                    index: 0,
-                    width: w as u32,
-                    height: h as u32,
-                    left: rect.left,
-                    top: rect.top,
-                    is_primary: rect.left == 0 && rect.top == 0,
-                });
             }
+
+            // Use IDesktopWallpaper results directly when they match or exceed Win32 display count.
+            let mut result = if !com_monitors.is_empty()
+                && com_monitors.len() >= win32_displays.len()
+            {
+                com_monitors
+            } else if !win32_displays.is_empty() {
+                logging::info(format!(
+                    "使用 EnumDisplayMonitors 回退枚举（COM={} / Win32={} / raw_paths={}）",
+                    com_monitors.len(),
+                    win32_displays.len(),
+                    com_raw_paths.len()
+                ));
+                win32_displays
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, d)| {
+                        // Prefer matching IDesktopWallpaper raw path (case-insensitive) by DeviceID.
+                        let matched_com = if !d.device_id.is_empty() {
+                            com_raw_paths
+                                .iter()
+                                .find(|p| p.eq_ignore_ascii_case(&d.device_id))
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        let id = matched_com
+                            .or_else(|| {
+                                if !d.device_id.is_empty() {
+                                    Some(d.device_id.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| com_raw_paths.get(idx).cloned())
+                            .unwrap_or_else(|| d.device_name.clone());
+                        logging::info(format!(
+                            "回退显示器[{idx}] dev={} id={id} {}x{} primary={}",
+                            d.device_name, d.width, d.height, d.is_primary
+                        ));
+                        MonitorInfo {
+                            id,
+                            index: 0,
+                            width: d.width,
+                            height: d.height,
+                            left: d.left,
+                            top: d.top,
+                            is_primary: d.is_primary,
+                        }
+                    })
+                    .collect()
+            } else {
+                com_monitors
+            };
 
             // Sort deterministically left-to-right, top-to-bottom.
-            monitors.sort_by_key(|m| (m.left, m.top));
-            for (idx, m) in monitors.iter_mut().enumerate() {
+            result.sort_by_key(|m| (m.left, m.top));
+            for (idx, m) in result.iter_mut().enumerate() {
                 m.index = idx + 1;
             }
-            if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
-                monitors[0].is_primary = true;
+            if !result.is_empty() && !result.iter().any(|m| m.is_primary) {
+                result[0].is_primary = true;
             }
 
-            Ok(monitors)
+            Ok(result)
         }
 
         fn get_wallpaper(&self, monitor_id: &str) -> Result<String, String> {
+            let Some(wp) = &self.wallpaper else {
+                return Ok(String::new());
+            };
             let id_w = to_wide(monitor_id);
-            let raw: PWSTR = unsafe { self.wallpaper.GetWallpaper(PCWSTR(id_w.as_ptr())) }
+            let raw: PWSTR = unsafe { wp.GetWallpaper(PCWSTR(id_w.as_ptr())) }
                 .map_err(|e| format!("读取壁纸路径失败: {e}"))?;
             let path = pwstr_to_string(raw);
             unsafe { CoTaskMemFree(Some(raw.0 as *const _)) };
@@ -182,13 +302,27 @@ mod win {
             let abs_path = std::fs::canonicalize(&clean_path)
                 .map(|p| normalize_wallpaper_path(&p.to_string_lossy()))
                 .unwrap_or(clean_path);
-            let id_w = to_wide(monitor_id);
-            let path_w = to_wide(&abs_path);
-            unsafe {
-                self.wallpaper
-                    .SetWallpaper(PCWSTR(id_w.as_ptr()), PCWSTR(path_w.as_ptr()))
+
+            let is_gdi_fallback = monitor_id.starts_with(r"\\.\DISPLAY");
+
+            if let Some(wp) = &self.wallpaper {
+                let id_w = to_wide(monitor_id);
+                let path_w = to_wide(&abs_path);
+                match unsafe { wp.SetWallpaper(PCWSTR(id_w.as_ptr()), PCWSTR(path_w.as_ptr())) } {
+                    Ok(()) => return Ok(()),
+                    Err(err) if is_gdi_fallback => {
+                        logging::error(format!(
+                            "IDesktopWallpaper::SetWallpaper 对回退 ID ({monitor_id}) 失败: {err}，尝试 SystemParametersInfoW"
+                        ));
+                        return set_wallpaper_spi(&abs_path);
+                    }
+                    Err(err) => {
+                        return Err(format!("设置显示器壁纸失败 ({abs_path}): {err}"));
+                    }
+                }
             }
-            .map_err(|e| format!("设置显示器壁纸失败 ({abs_path}): {e}"))
+
+            set_wallpaper_spi(&abs_path)
         }
 
         fn set_wallpaper_all(&self, path: &str) -> Result<(), String> {
@@ -196,24 +330,126 @@ mod win {
             let abs_path = std::fs::canonicalize(&clean_path)
                 .map(|p| normalize_wallpaper_path(&p.to_string_lossy()))
                 .unwrap_or(clean_path);
-            let path_w = to_wide(&abs_path);
-            unsafe {
-                self.wallpaper
-                    .SetWallpaper(PCWSTR::null(), PCWSTR(path_w.as_ptr()))
+
+            if let Some(wp) = &self.wallpaper {
+                let path_w = to_wide(&abs_path);
+                if unsafe { wp.SetWallpaper(PCWSTR::null(), PCWSTR(path_w.as_ptr())) }.is_ok() {
+                    return Ok(());
+                }
             }
-            .map_err(|e| format!("设置全部屏幕壁纸失败 ({abs_path}): {e}"))
+
+            set_wallpaper_spi(&abs_path)
         }
 
         fn get_style(&self) -> Result<WallpaperStyle, String> {
-            let pos = unsafe { self.wallpaper.GetPosition() }
+            let Some(wp) = &self.wallpaper else {
+                return Ok(WallpaperStyle::Fill);
+            };
+            let pos = unsafe { wp.GetPosition() }
                 .map_err(|e| format!("获取壁纸显示方式失败: {e}"))?;
             Ok(from_dwpos(pos))
         }
 
         fn set_style(&self, style: WallpaperStyle) -> Result<(), String> {
-            unsafe { self.wallpaper.SetPosition(to_dwpos(style)) }
+            let Some(wp) = &self.wallpaper else {
+                return Err("IDesktopWallpaper 不可用，无法设置显示方式".into());
+            };
+            unsafe { wp.SetPosition(to_dwpos(style)) }
                 .map_err(|e| format!("设置壁纸显示方式失败 ({}): {e}", style.display_name_zh()))
         }
+    }
+
+    fn set_wallpaper_spi(abs_path: &str) -> Result<(), String> {
+        let mut path_w = to_wide(abs_path);
+        // Deliberately omit SPIF_SENDWININICHANGE to avoid blocking on hung windows.
+        let res = unsafe {
+            SystemParametersInfoW(
+                SPI_SETDESKWALLPAPER,
+                0,
+                Some(path_w.as_mut_ptr() as *mut _),
+                SPIF_UPDATEINIFILE,
+            )
+        };
+        if let Err(err) = res {
+            return Err(format!("SystemParametersInfoW 失败 ({abs_path}): {err}"));
+        }
+        let _ = unsafe {
+            SendNotifyMessageW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(SPI_SETDESKWALLPAPER.0 as usize),
+                LPARAM(0),
+            )
+        };
+        Ok(())
+    }
+
+    fn enumerate_win32_displays() -> Vec<Win32Display> {
+        let mut out: Vec<Win32Display> = Vec::new();
+        let data_ptr = (&mut out as *mut Vec<Win32Display>) as isize;
+        let _ = unsafe {
+            EnumDisplayMonitors(
+                HDC::default(),
+                None,
+                Some(enum_monitor_proc),
+                LPARAM(data_ptr),
+            )
+        };
+        out
+    }
+
+    unsafe extern "system" fn enum_monitor_proc(
+        hmonitor: HMONITOR,
+        _hdc: HDC,
+        _lprect: *mut RECT,
+        dwdata: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(dwdata.0 as *mut Vec<Win32Display>);
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+
+        if GetMonitorInfoW(hmonitor, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+            let rc = mi.monitorInfo.rcMonitor;
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            if w > 0 && h > 0 {
+                let device_name = utf16_array_to_string(&mi.szDevice);
+                let is_primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+
+                // Resolve the monitor device interface ID (same format as IDesktopWallpaper).
+                let dev_name_w = to_wide(&device_name);
+                let mut dd = DISPLAY_DEVICEW::default();
+                dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as u32;
+                let device_id = if EnumDisplayDevicesW(
+                    PCWSTR(dev_name_w.as_ptr()),
+                    0,
+                    &mut dd,
+                    EDD_GET_DEVICE_INTERFACE_NAME_FLAG,
+                )
+                .as_bool()
+                {
+                    utf16_array_to_string(&dd.DeviceID)
+                } else {
+                    String::new()
+                };
+
+                list.push(Win32Display {
+                    device_name,
+                    device_id,
+                    left: rc.left,
+                    top: rc.top,
+                    width: w as u32,
+                    height: h as u32,
+                    is_primary,
+                });
+            }
+        }
+        BOOL(1)
+    }
+
+    fn utf16_array_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
     }
 
     fn to_dwpos(style: WallpaperStyle) -> DESKTOP_WALLPAPER_POSITION {

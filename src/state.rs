@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
 
 use crate::settings::AppSettings;
@@ -28,6 +28,8 @@ pub struct AppState {
     pub last_error: Mutex<Option<String>>,
     /// Monotonically incremented whenever visible state changes.
     pub state_version: AtomicU64,
+    /// Event-driven wakeup signal for the scheduler thread (0% idle CPU).
+    pub scheduler_wake: (Mutex<()>, Condvar),
 }
 
 impl AppState {
@@ -46,6 +48,7 @@ impl AppState {
             last_change: Mutex::new(Instant::now()),
             last_error: Mutex::new(None),
             state_version: AtomicU64::new(1),
+            scheduler_wake: (Mutex::new(()), Condvar::new()),
         }
     }
 
@@ -57,6 +60,12 @@ impl AppState {
         self.state_version.load(Ordering::Relaxed)
     }
 
+    /// Wake the sleeping scheduler thread immediately when settings or pause state change.
+    pub fn notify_scheduler(&self) {
+        let (_guard, cvar) = &self.scheduler_wake;
+        cvar.notify_all();
+    }
+
     pub fn clear_rotation_caches(&self) {
         lock(&self.history).clear();
         lock(&self.redo).clear();
@@ -64,6 +73,7 @@ impl AppState {
         lock(&self.sequential_cursors).clear();
         lock(&self.failed_images).clear();
         self.bump_version();
+        self.notify_scheduler();
     }
 }
 
