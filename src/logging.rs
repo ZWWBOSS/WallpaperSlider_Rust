@@ -8,9 +8,7 @@ const MAX_LOG_BYTES: u64 = 1024 * 1024; // 1 MB
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn log_file_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WallpaperSlider")
+    crate::paths::data_dir()
         .join("logs")
         .join("wallpaperslider.log")
 }

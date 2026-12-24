@@ -62,9 +62,7 @@ pub fn compose_wallpaper(
 }
 
 fn composite_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WallpaperSlider")
+    crate::paths::data_dir()
 }
 
 /// Core virtual-desktop compositor separated from disk I/O for unit testing.

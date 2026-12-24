@@ -201,10 +201,7 @@ impl Default for AppSettings {
 }
 
 pub fn settings_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("WallpaperSlider")
-        .join("settings.json")
+    crate::paths::config_dir().join("settings.json")
 }
 
 pub fn load_settings() -> AppSettings {

@@ -1,0 +1,28 @@
+{
+  "folder_path": "",
+  "include_subfolders": false,
+  "interval_minutes": 60,
+  "mode": "Random",
+  "wallpaper_style": "Fill",
+  "multi_monitor_mode": "Independent",
+  "monitor_folders": {},
+  "force_composite": false,
+  "autostart": false,
+  "dark_mode": null,
+  "pause_on_fullscreen": true,
+  "context_rules_enabled": false,
+  "work_folder": null,
+  "personal_folder": null,
+  "work_days": [
+    true,
+    true,
+    true,
+    true,
+    true,
+    false,
+    false
+  ],
+  "work_start_hour": 9,
+  "work_end_hour": 18,
+  "force_mode": null
+}

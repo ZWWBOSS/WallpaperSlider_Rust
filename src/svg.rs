@@ -32,10 +32,7 @@ pub fn resolve_wallpaper_path(path: &str, target_w: u32, target_h: u32) -> Resul
 }
 
 fn cache_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("WallpaperSlider")
-        .join("svg_cache")
+    crate::paths::data_dir().join("svg_cache")
 }
 
 fn cache_file_path(svg_path: &Path, width: u32, height: u32) -> PathBuf {

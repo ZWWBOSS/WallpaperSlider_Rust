@@ -1,0 +1,20 @@
+[2026-12-23 15:56:23] [INFO] WallpaperSlider 启动 (folder=, style=填充, multi_mode=Independent, interval=15m)
+[2026-12-23 15:56:23] [ERROR] 创建 IDesktopWallpaper COM 对象失败（将使用 Win32 回退模式）: Class not registered (0x80040154)
+[2026-12-23 15:56:23] [INFO] EnumDisplayMonitors 检测到 2 台活动显示器
+[2026-12-23 15:56:23] [INFO] 使用 EnumDisplayMonitors 回退枚举（COM=0 / Win32=2 / raw_paths=0）
+[2026-12-23 15:56:23] [INFO] 回退显示器[0] dev=\\.\DISPLAY1 id=\\?\DISPLAY#DELD106#5&dfd98f5&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} 3840x2160 primary=true
+[2026-12-23 15:56:23] [INFO] 回退显示器[1] dev=\\.\DISPLAY2 id=\\?\DISPLAY#SAM0D2C#5&dfd98f5&0&UID4359#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} 1920x1080 primary=false
+[2026-12-23 15:56:30] [INFO] 用户从托盘退出程序
+[2026-12-24 09:10:40] [INFO] WallpaperSlider 启动 (folder=, style=填充, multi_mode=Independent, interval=15m)
+[2026-12-24 09:10:40] [INFO] EnumDisplayMonitors 检测到 2 台活动显示器
+[2026-12-24 09:10:40] [INFO] IDesktopWallpaper::GetMonitorDevicePathCount() = 8
+[2026-12-24 09:10:40] [INFO] 显示器[0] id=\\?\DISPLAY#DELD106#5&dfd98f5&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} rect=(0,0,3840,2160) size=3840x2160
+[2026-12-24 09:10:40] [INFO] 显示器[1] id=\\?\DISPLAY#SAM0D2C#5&dfd98f5&0&UID4359#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} rect=(3840,157,5760,1237) size=1920x1080
+[2026-12-24 09:10:40] [ERROR] GetMonitorRECT(\\?\DISPLAY#SAM0D2C#5&dfd98f5&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}) 失败: Unspecified error (0x80004005)
+[2026-12-24 09:10:40] [ERROR] GetMonitorRECT(\\?\DISPLAY#DELD105#5&dfd98f5&0&UID4354#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}) 失败: Unspecified error (0x80004005)
+[2026-12-24 09:10:40] [ERROR] GetMonitorRECT(\\?\DISPLAY#Default_Monitor#1&8713bca&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}) 失败: Unspecified error (0x80004005)
+[2026-12-24 09:10:40] [ERROR] GetMonitorRECT(\\?\DISPLAY#DELD105#5&dfd98f5&0&UID4359#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}) 失败: Unspecified error (0x80004005)
+[2026-12-24 09:10:40] [INFO] 显示器[6] id=\\?\DISPLAY#SAM0D2C#5&dfd98f5&0&UID4359#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7} rect=(3840,157,5760,1237) size=1920x1080
+[2026-12-24 09:10:40] [ERROR] GetMonitorRECT(\\?\DISPLAY#MTT1337#1&28a6823a&0&UID256#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}) 失败: Unspecified error (0x80004005)
+[2026-12-24 09:10:58] [INFO] 手动暂停轮播
+[2026-12-24 09:11:06] [INFO] 用户从托盘退出程序

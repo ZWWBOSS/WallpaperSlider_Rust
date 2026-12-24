@@ -1,0 +1,1 @@
+﻿WallpaperSlider portable edition. Run wallpaper-slider.exe. With the 'portable' marker present, settings/logs/cache are stored in .\WallpaperSlider\ next to the exe, so this folder is fully self-contained and can be moved or copied to another PC.

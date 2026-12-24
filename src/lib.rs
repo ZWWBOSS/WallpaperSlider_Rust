@@ -3,6 +3,7 @@ pub mod compositor;
 pub mod context;
 pub mod fullscreen;
 pub mod logging;
+pub mod paths;
 pub mod scanner;
 pub mod scheduler;
 pub mod settings;
